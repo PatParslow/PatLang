@@ -148,42 +148,220 @@ against its pin (below). A source may be a directory, a zip archive of one
 system's roots); an archive's entry whose name would leave its directory is
 refused before anything is written.
 
-## Trust
+## Trust: how packages are signed, and why
 
-Package trust uses the same group model as PatLang networking. The plan is
-in `docs/plans/package-trust.md`. In outline:
+### Why sign packages at all
 
-- a package's publishers form a group, and a release is the group's quorum
-  certificate over a statement naming the manifest's hash;
-- the group's membership history is a signed log starting at a genesis
-  record, whose hash a consumer pins once;
-- verification uses public data only, and trust does not carry from a
-  package to its dependencies.
+A package is code your program will run. Before `pkg` installs one it has
+to answer three questions:
 
-The records and their checks are built (`packages/trust`, T1), and
-`self_hosting/v2/examples/trust_attacks.patlang` runs them with Ed25519
-written in PatLang. The consumer's trust store (pins, epochs that only rise,
-shipped pins and `trust.lock`) is built, and so is `pkg`, the publisher's
-and the consumer's tool:
+1. Are these the files the package's manifest names?
+2. Is this manifest one the package's publishers actually released?
+3. Do those publishers still stand behind it: are they still the package's
+   publishers, and has the release not been withdrawn?
+
+The `file` lines in a manifest answer the first: each names a file and its
+SHA-256 hash. They cannot answer the second, because anyone who can change
+a file can also change the manifest beside it. A mirror, a compromised
+download server, a tampered archive or a copy passed between machines could
+all hand you a package whose files and manifest agree with each other and
+were never published by anyone you trust. A signature by the publishers
+over the manifest's hash closes that gap: changing any file changes its hash,
+which changes the manifest, which no longer matches what was signed, and
+making a new signature needs a publisher's secret key.
+
+Signing also means **where a package came from does not matter**. A
+directory, a zip archive, or an https URL are all checked the same way, so a
+package fetched from an untrusted mirror is as safe as one from the
+repository, provided it verifies. HTTPS protects the transfer; the
+signature protects the package.
+
+### The model in brief
+
+PatLang's package trust uses the same group model as its networking
+(`docs/plans/package-trust.md`, `docs/plans/ensemble-membership.md`):
+
+- **A package's publishers form a group.** Each member has an Ed25519 key
+  pair they made themselves. The group's **membership view** lists the
+  members' public keys and its **quorum**: how many must sign for the group
+  to have decided something (by default a majority; a group of one needs
+  its one member).
+- **The group starts at a genesis record**, signed by every founding member.
+  The SHA-256 hash of that record identifies the group for good. This hash
+  is what you **pin**: it is the one thing you have to get from somewhere you
+  trust.
+- **Membership changes are epochs.** Each change is a transition record
+  signed by a quorum of the members before it, so the group's whole history
+  is a chain back to the genesis. A consumer who pinned the genesis can
+  follow the chain to the current members without trusting anyone new.
+- **A release is a statement** naming the package, its version and its
+  manifest's hash, signed by a quorum of the group at the current epoch: that
+  quorum of signatures is the release's **certificate**.
+- **A withdrawal** is a certified statement that a release should no longer
+  be installed (a bad build, a vulnerability), with its reason.
+- **Verifying uses only public data.** Every record and signature ships in the
+  package's `trust/` directory, so checking needs no network, no server and
+  no secret, and works years after the release with no publisher online.
+
+No real-world identity is involved anywhere. A publisher is whoever holds a
+key in the group; your pin says which group you trust.
+
+The records are plain ASCII text, one `key value` field a line. A real
+release certificate, for this repository's zip package:
 
 ```
+record patlang-release 1
+group 498b853f...c3a4          the genesis hash: which group
+epoch 0                        which epoch of its membership
+view bef616b4...d8f5           the hash of that epoch's membership view
+package zip
+version 0.2.0
+manifest e383217c...0e8d       the hash of manifest.pkg
+created 2026-11-24
+```
+
+with `0.2.0.sig` beside it holding `sign SLOT SIGNATURE`, one line for each
+member who signed.
+
+### What `pkg` checks, in order
+
+Given a package directory (`pkg verify`, and every candidate `pkg install`
+or `pkg resolve` considers):
+
+1. every file the manifest names is there and matches its hash (an install
+   copies only those files and the trust records, so anything else shipped
+   in the directory is left behind);
+2. the genesis record's hash is the one pinned for this package's name, and
+   every founder signed it;
+3. each membership transition starts from the epoch before it and is signed
+   by a quorum of that epoch's members;
+4. the log has not gone backwards: it reaches at least the highest epoch
+   your trust store has seen for this package (a stale log replayed by a
+   mirror is refused);
+5. the release certificate names this package, this version and this
+   manifest's hash, at an epoch in the log, signed by a quorum of that
+   epoch's members;
+6. no withdrawal names the release, and no signer's key was revoked by a
+   later transition in a way that leaves the release short of its quorum.
+
+If any check fails, the package is refused with the reason, and an install
+changes nothing in your project.
+
+### Where your first pin comes from
+
+A package cannot vouch for its own genesis hash, because whoever could
+change the package could change a pin shipped inside it. So the first pin
+comes from outside it, in one of three ways:
+
+- **Shipped:** `packages/trust.pins` in this repository lists the genesis
+  hash of each of the repository's own packages. Give it with
+  `--pins packages/trust.pins`. You are then trusting this repository's
+  history for those hashes.
+- **Given by you:** `pkg pin NAME HASH`, with a hash the publisher gave you
+  through a channel you trust (their own site, a signed message, in person).
+  A pin you gave wins over a shipped one, and a difference between them is
+  reported.
+- **On first use**, only when you ask (`pkg install NAME --pin-first-use`):
+  the genesis hash of whatever you install first is recorded. This catches
+  any substitution after that first install, and nothing before it; `pkg`
+  says when it has taken a pin this way.
+
+Pins and the highest epoch seen live in your **trust store**, one file a
+package under `PatLang/trust/pins/` in your user data directory
+(`LOCALAPPDATA` on Windows; `XDG_DATA_HOME`, else `~/.local/share`, on
+Linux), or under `--profile DIR`. Only you should be able to write there.
+
+Trust does not carry from a package to its dependencies: zip depending on
+deflate does not make deflate trusted. Each package is checked against its
+own pin, so you need one for every package an install brings in.
+
+### The project's `trust.lock`
+
+`pkg install` writes `trust.lock` beside the project's `packages/`: one line
+a package, with the version, the pin and the manifest hash it installed.
+Commit it with the project. A later install that would change any of those
+for a locked package is refused unless you pass `--update`, so a checkout
+builds with exactly the packages it was tested with, and a newly released
+version (even a properly signed one) arrives only when you ask for it.
+`pkg list` shows how each installed package stands against the lock.
+
+### Using it: installing signed packages
+
+```
+# build pkg once, from the repository root
 ./self_hosting/build/v2.exe packages/tools/pkg.patlang packages/tools/build/pkg.exe --workers 4
-./packages/tools/build/pkg.exe keygen owner
-./packages/tools/build/pkg.exe genesis packages/zip owner
-./packages/tools/build/pkg.exe propose packages/zip
-./packages/tools/build/pkg.exe sign packages/zip 0.2.0 owner
-./packages/tools/build/pkg.exe certify packages/zip 0.2.0
-./packages/tools/build/pkg.exe pin zip GENESIS-HASH
-./packages/tools/build/pkg.exe verify packages/zip
+
+# the repository's own packages, trusting the shipped pins
+./packages/tools/build/pkg.exe install text_structure --from packages --project DIR --pins packages/trust.pins
+
+# someone else's package: pin its group first, with the hash they gave you
+./packages/tools/build/pkg.exe pin mypkg GENESIS-HASH
+./packages/tools/build/pkg.exe install mypkg --from https://example.org/mypkg.zip --project DIR
+
+# check a package directory without installing it
+./packages/tools/build/pkg.exe verify --pins packages/trust.pins packages/zip
 ```
 
-`pkg verify` checks a package directory against the pin for its name (the
-store's, else one from `--pins FILE`, lines of `pin NAME HASH`), runs every
-check of the package and its log, and refuses a log behind the epoch the
-store has seen. Keys and pins are kept in the user's own directory
-(`--profile DIR` for another). `pkg install` runs the same checks on every
-package it considers, and `pkg withdraw PKGDIR VERSION REASON NAME...` lets a
-group withdraw a release.
+The first install puts port_marshal, file_marshal and text_structure into
+`DIR/packages/`, in that order, each verified where it was staged before
+anything in `DIR/packages/` changes.
+
+### Publishing: signing your own package
+
+Once per publisher, make a key. It is written to `keys/NAME` in your profile
+directory and its public key printed:
+
+```
+./packages/tools/build/pkg.exe keygen alice
+```
+
+Once per package, found its group with the founders' keys. Every founder
+signs the genesis here, so with several founders each runs this in a
+profile holding their own key, or the keys are brought together for it.
+The printed genesis hash is what you publish for consumers to pin:
+
+```
+./packages/tools/build/pkg.exe genesis packages/mypkg alice
+```
+
+For each release, after the manifest's `file` lines and `version` are final:
+
+```
+./packages/tools/build/pkg.exe propose packages/mypkg                # writes trust/release/VERSION.rec
+./packages/tools/build/pkg.exe sign packages/mypkg 0.1.0 alice       # each member: VERSION.sig.SLOT
+./packages/tools/build/pkg.exe certify packages/mypkg 0.1.0          # a quorum of those into VERSION.sig
+```
+
+`certify` refuses until enough members have signed. Ship the package
+directory with its `trust/` directory; that is everything a consumer needs.
+
+Any change to what a package ships (a file, a dependency, the version)
+changes its manifest, so it needs a new version and a new release: until
+then `pkg verify` refuses it, since the manifest is no longer the one the
+release names. To withdraw a release, a quorum signs:
+
+```
+./packages/tools/build/pkg.exe withdraw packages/mypkg 0.1.0 "a bad build" alice
+```
+
+**Look after your key.** `keys/NAME` holds the secret seed in plain hex, with
+no passphrase: anyone who reads it can sign releases as you. Keep it in a
+directory only you can read, and back it up. Losing it means you can no
+longer sign for the group, and a group of one with a lost key cannot sign
+another release.
+
+### What is not built yet
+
+- **Changing a group's membership.** Transitions (adding a member, removing
+  one, revoking a key) are in the record formats and `pkg` checks them, but
+  `pkg` has no command yet to make one. Until it does, a group keeps its
+  founding members.
+- **Recommended pins for dependencies** (a manifest suggesting a pin for a
+  package it depends on) are planned, not built.
+- Each of the repository's own packages has a group of one member, the
+  owner's key, so their releases rest on that one key.
+
+### `pkg resolve`, `pkg list`, and watching an install
 
 `pkg resolve`, given what `pkg install` is given, prints what an install
 would do (a line a package, `install NAME VERSION epoch N pin SOURCE` or
@@ -197,27 +375,18 @@ announced as `pkg` (`--name NAME` for another) so `signal_discover_one`
 finds it; `--progress FILE` also writes each of those steps to FILE as it
 starts.
 
-Each of the repository's own packages has a group of one member, the
-owner's key, with a genesis in its `trust/log/` and a release certificate
-for its version in `trust/release/`, and `packages/trust.pins` lists their
-genesis hashes. So a project can install them from a checkout:
-
-```
-./packages/tools/build/pkg.exe install text_structure --from packages --project DIR --pins packages/trust.pins
-```
-
-which installs port_marshal, file_marshal and text_structure, in that
-order. A change to a package's manifest (any file it ships, a dependency, its
-version) needs a new version and its release, made with the owner's key,
-which only the owner holds: `pkg propose packages/NAME`, `pkg sign
-packages/NAME VERSION owner`, `pkg certify packages/NAME VERSION`. Until
-then `pkg verify` refuses the package, since its manifest is not the one the
-release names.
-
 Two packages include libraries of the repository outside `packages/`
 (port_marshal `self_hosting/lib/signals.patlang`, text_structure
 `self_hosting/lib/dom.patlang`), so they work installed only where that
 directory is found beside the project's `packages/`.
+
+The records' checks are in `packages/trust` (with Ed25519 written in
+PatLang, in `packages/curve25519`), and
+`self_hosting/v2/examples/trust_attacks.patlang` runs them against fifteen
+attacks: a trojan under a genuine release, forged, duplicated, copied and
+malleated signatures, a counterfeit group, a leaked key used before and
+after its revocation, a log entry admitting the attacker, a replayed log,
+and a forged withdrawal.
 
 ## Running a package's specs
 
