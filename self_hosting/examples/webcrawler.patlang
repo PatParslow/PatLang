@@ -1,247 +1,296 @@
-include "../lib/context.patlang"
+# A web crawler: from a seed page, every page of the seed's site that links
+# reach, breadth first, each fetched once.
+#
+#   webcrawler.patlang SEED_URL [--out DIR] [--max-pages N] [--delay-ms N]
+#                      [--name NAME]
+#
+# For each page it writes DIR/pages/N.txt (the page's text) and a line of
+# DIR/index.tsv: N, the URL, the HTTP status (or "err:" and why), the title.
+# Only pages on the seed's scheme, host and port are followed, and only
+# those served as HTML have their links read. Between requests it waits
+# --delay-ms (1000), and it stops once DIR holds --max-pages (50) pages,
+# counting those of earlier runs.
+#
+# Watching and stopping it. It announces itself as NAME (webcrawler), so
+# another program finds it with signal_discover_one(NAME, ...) and asks:
+#   status  "pages N, waiting M, at URL": done, still to fetch, and the page
+#           being fetched ("-" between pages)
+#   quit    finish the page in hand, then stop; the reply is "stopping"
+# Each page is fetched on a thread of its own while the crawler answers
+# signals, so a slow server does not keep a status query waiting.
+#
+# Stopping and starting again. DIR/frontier.log lists every URL the crawl
+# has found, in the order found, and DIR/index.tsv every page done. A page's
+# links are written to the frontier before its line goes in the index, so
+# whenever the crawler stops, quit or crash, running it again with the same
+# DIR goes on from the first URL of the frontier not yet in the index,
+# fetching nothing twice that was finished. Both are appended to, a line at
+# a time, and read once at the start, so the bookkeeping costs the same per
+# page however large the crawl grows. (lib/queue.patlang rereads every
+# message of a topic on each call, which over a crawl would be quadratic.)
+#
+# A host that is not this machine is reached only because the crawler
+# declares tcp_allow_remote() (spec 1.8).
+
+include "../lib/crawl.patlang"
 include "../lib/signal_discovery.patlang"
-include "../lib/queue.patlang"
 
-let args = argv()
+class Crawl {
+  field seed = ""
+  field out = "crawl_out"
+  field max_pages = 50
+  field delay_ms = 1000
+  field name = "webcrawler"
+  field done = 0
+  field current = "-"
+  field stopping = false
+  # the frontier: every URL found, in order; next is the first not yet done
+  field frontier = []
+  field next = 0
+}
 
-# ===================================================================
-# TOP-LEVEL SIGNAL HANDLERS & HELPER FUNCTIONS
-# ===================================================================
-let ctx = context_new()
-context_hold(ctx)
+make a function called usage returns r
+  print("usage: webcrawler.patlang SEED_URL [--out DIR] [--max-pages N] [--delay-ms N] [--name NAME]")
+  return os_exit(2)
+end
+
+# The settings from the command line, into crawl; false when they are wrong.
+make a function called read_args takes crawl, args returns ok
+  if list_len(args) < 1 then
+    return false
+  end
+  crawl.seed = crawl_defrag(args[0])
+  if hc_parse_url(crawl.seed)[0] != "ok" then
+    print("not an http or https URL: " + args[0])
+    return false
+  end
+  let i = 1
+  while i < list_len(args) do
+    if i + 1 >= list_len(args) then
+      return false
+    end
+    let flag = args[i]
+    let value = args[i + 1]
+    if flag == "--out" then
+      crawl.out = value
+    elif flag == "--max-pages" then
+      crawl.max_pages = to_num(value)
+    elif flag == "--delay-ms" then
+      crawl.delay_ms = to_num(value)
+    elif flag == "--name" then
+      crawl.name = value
+    else
+      return false
+    end
+    let i = i + 2
+  end
+  return true
+end
+
+make a function called frontier_path takes crawl returns p
+  return crawl.out + "/frontier.log"
+end
+
+make a function called index_path takes crawl returns p
+  return crawl.out + "/index.tsv"
+end
+
+# A log's complete lines, as a vec. A line cut short by a crash has no
+# newline after it: it is left out, and a newline is added so the next line
+# starts clean.
+make a function called log_lines takes path returns lines
+  let lines = vec_new()
+  if not file_exists(path) then
+    return lines
+  end
+  let text = read_file(path)
+  if text == "" then
+    return lines
+  end
+  let all = split_lines(text)
+  let n = list_len(all)
+  if not str_ends_with(text, chr(10)) then
+    append_file(path, chr(10))
+    let n = n - 1
+  end
+  let i = 0
+  while i < n do
+    vec_push(lines, all[i])
+    let i = i + 1
+  end
+  return lines
+end
+
+# The URL field of an index line: N <tab> URL <tab> ...
+make a function called index_url takes line returns url
+  let fields = str_split_tabs(line)
+  if list_len(fields) < 2 then
+    return ""
+  end
+  return fields[1]
+end
+
+make a function called str_split_tabs takes line returns fields
+  let b = bytes_from_str(line)
+  let fields = []
+  let from = 0
+  let k = 0
+  while k <= bytes_len(b) do
+    if (k == bytes_len(b)) or (bytes_get(b, k) == 9) then
+      let fields = list_push(fields, bytes_to_str(bytes_slice(b, from, k - from)))
+      let from = k + 1
+    end
+    let k = k + 1
+  end
+  return fields
+end
+
+# What the logs say was found and done: crawl.frontier, crawl.next and
+# crawl.done, and the set of URLs found (returned). A new crawl starts with
+# the seed.
+make a function called resume takes crawl returns found
+  let found = crawl_set_new()
+  let finished = crawl_set_new()
+  let index = log_lines(index_path(crawl))
+  let i = 0
+  while i < vec_len(index) do
+    crawl_set_add(finished, index_url(vec_get(index, i)))
+    let i = i + 1
+  end
+  crawl.done = vec_len(index)
+  let frontier = vec_new()
+  let lines = log_lines(frontier_path(crawl))
+  let i = 0
+  while i < vec_len(lines) do
+    let line = vec_get(lines, i)
+    if crawl_set_add(found, line) then
+      vec_push(frontier, line)
+    end
+    let i = i + 1
+  end
+  if vec_len(frontier) == 0 then
+    append_file(frontier_path(crawl), crawl.seed + chr(10))
+    crawl_set_add(found, crawl.seed)
+    vec_push(frontier, crawl.seed)
+  end
+  crawl.frontier = frontier
+  # the pages done are the frontier's first, in order, but a page found
+  # later than one left unfinished may be done too: skip every done page
+  let n = 0
+  while (n < vec_len(frontier)) and crawl_set_has(finished, vec_get(frontier, n)) do
+    let n = n + 1
+  end
+  crawl.next = n
+  ensure crawl.next <= vec_len(crawl.frontier)
+  return found
+end
+
+# Fetches url on a thread, answering signals until it comes back.
+make a function called fetch takes crawl, port, url returns got
+  crawl.current = url
+  let t = thread_spawn(|| do
+    return http_get(url)
+  end)
+  while not thread_poll(t) do
+    signal_poll(port, 20)
+  end
+  crawl.current = "-"
+  return thread_result(t)
+end
+
+# One line's field: tabs and line breaks as spaces.
+make a function called field_text takes text returns out
+  return regex_replace(text, "[\\t\\r\\n]", " ")
+end
+
+# Fetches the next page, writes its text and index line, and adds the links
+# it finds on the site to the frontier first.
+make a function called crawl_one takes crawl, port, found returns done
+  let url = vec_get(crawl.frontier, crawl.next)
+  let n = crawl.done + 1
+  let got = fetch(crawl, port, url)
+  let status = ""
+  let title = ""
+  if got[0] == "ok" then
+    let status = "" + got[1]
+    let body = got[3]
+    let html = regex_test(hc_lower(http_header(got, "Content-Type")), "html")
+    if html then
+      let title = crawl_title(body)
+      write_file(crawl.out + "/pages/" + n + ".txt", crawl_text(body) + chr(10))
+      let links = crawl_links(body, url)
+      let fb = sb_new()
+      let i = 0
+      while i < list_len(links) do
+        let link = links[i]
+        if crawl_same_site(link, crawl.seed) and crawl_set_add(found, link) then
+          sb_push(fb, link + chr(10))
+          vec_push(crawl.frontier, link)
+        end
+        let i = i + 1
+      end
+      let new_lines = sb_str(fb)
+      if new_lines != "" then
+        append_file(frontier_path(crawl), new_lines)
+      end
+    else
+      write_file(crawl.out + "/pages/" + n + ".txt", body)
+    end
+  else
+    let status = "err:" + got[1]
+    let title = field_text(got[2])
+  end
+  append_file(index_path(crawl), n + chr(9) + url + chr(9) + status + chr(9) + field_text(title) + chr(10))
+  crawl.done = n
+  crawl.next = crawl.next + 1
+  return true
+end
+
+# Waits ms, answering signals, or less if a quit comes.
+make a function called polite_wait takes crawl, port, ms returns done
+  let until = clock_ms() + ms
+  while (not crawl.stopping) and (clock_ms() < until) do
+    signal_poll(port, 20)
+  end
+  return true
+end
+
+let crawl = new("Crawl")
+
+when status do
+  signal_reply("pages " + crawl.done + ", waiting " + (vec_len(crawl.frontier) - crawl.next) + ", at " + crawl.current)
+end
 
 when quit do
-  let ctx = context_held()
-  ctx_set(ctx, "should_stop", "1")
-  signal_reply("bye")
+  crawl.stopping = true
+  signal_reply("stopping")
 end
 
-# Simple HTML strip heuristic: removes script/style blocks & HTML tags
-make a function called strip_html takes html returns clean_text
-  let s = html
-  # Strip common script and style blocks
-  let s = regex_replace(s, "<script[\\s\\S]*?</script>", " ")
-  let s = regex_replace(s, "<style[\\s\\S]*?</style>", " ")
-  # Strip all remaining tags
-  let s = regex_replace(s, "<[^>]+>", " ")
-  # Normalize whitespace
-  let s = regex_replace(s, "\\s+", " ")
-  return str_trim(s)
+if not read_args(crawl, argv()) then
+  usage()
 end
+tcp_allow_remote()
+let found = resume(crawl)
+let port = signal_claim(0)
+signal_allow(["status", "quit"])
+signal_announce(crawl.name, port, [["status", "pages done, pages waiting, and the page being fetched"], ["quit", "finish the page in hand, then stop"]])
 
-# Extract domain or title for basic file naming
-make a function called sanitize_filename takes url returns filename
-  let clean = regex_replace(url, "https?://", "")
-  let clean = regex_replace(clean, "[^a-zA-Z0-9_]", "_")
-  return clean + ".html"
-end
-
-# ===================================================================
-# WORKER LOOPS (Driven by Queue Consumption)
-# ===================================================================
-make a function called run_crawler_loop takes ctx, port_id returns void
-  while ctx_get(ctx, "should_stop") == "0" do
-    let msg = queue_pop("urls_to_crawl")
-    if msg != "" then
-      log_line("[Crawler] Popped URL: " + msg)
-      
-      # Polite backoff between requests
-      sleep_ms(2000)
-      
-      let html = http_get(msg)
-      if html != "" then
-        # Package payload with metadata: "url|||html"
-        queue_push("raw_html", msg + "|||" + html)
-        log_line("[Crawler] Enqueued HTML for: " + msg)
-      else
-        log_line("[Crawler] Failed to fetch: " + msg)
-      end
-    else
-      signal_poll(port_id, 200)
-    end
+let first = true
+while (not crawl.stopping) and (crawl.done < crawl.max_pages) and (crawl.next < vec_len(crawl.frontier)) do
+  if not first then
+    polite_wait(crawl, port, crawl.delay_ms)
+  end
+  let first = false
+  if not crawl.stopping then
+    crawl_one(crawl, port, found)
   end
 end
 
-make a function called run_parser_loop takes ctx, port_id returns void
-  while ctx_get(ctx, "should_stop") == "0" do
-    let msg = queue_pop("raw_html")
-    if msg != "" then
-      let parts = sd_split(msg, "|||")
-      let url = parts[0]
-      let raw_html = parts[1]
-      
-      log_line("[Parser] Cleaning HTML for: " + url)
-      let text = strip_html(raw_html)
-      
-      queue_push("clean_text", url + "|||" + text)
-      log_line("[Parser] Enqueued clean text for: " + url)
-    else
-      signal_poll(port_id, 200)
-    end
-  end
-end
-
-make a function called run_summariser_loop takes ctx, port_id returns void
-  while ctx_get(ctx, "should_stop") == "0" do
-    let msg = queue_pop("clean_text")
-    if msg != "" then
-      let parts = sd_split(msg, "|||")
-      let url = parts[0]
-      let body_text = parts[1]
-      
-      log_line("[Summariser] Sending text to Ollama for: " + url)
-      
-      # Truncate text if needed to avoid context limit issues
-      let snippet = str_substr(body_text, 0, 3000)
-      
-      let prompt_payload = json_encode([
-        ["model", "llama3"],
-        ["prompt", "Summarize the key points of this webpage content cleanly:\\n\\n" + snippet],
-        ["stream", false]
-      ])
-      
-      let response = http_post("http://localhost:11434/api/generate", prompt_payload)
-      let summary = json_get(response, "response")
-      
-      if summary != "" then
-        queue_push("summaries", url + "|||" + summary)
-        log_line("[Summariser] Enqueued summary for: " + url)
-      else
-        log_line("[Summariser] Ollama returned empty response. Re-queueing...")
-        queue_push("clean_text", msg) # Re-queue for crash/failure recovery
-      end
-    else
-      signal_poll(port_id, 200)
-    end
-  end
-end
-
-make a function called run_publisher_loop takes ctx, port_id returns void
-  while ctx_get(ctx, "should_stop") == "0" do
-    let msg = queue_pop("summaries")
-    if msg != "" then
-      let parts = sd_split(msg, "|||")
-      let url = parts[0]
-      let summary = parts[1]
-      
-      log_line("[Publisher] Generating output HTML for: " + url)
-      
-      let html_doc = "<html><head><title>Summary: " + url + "</title></head><body>"
-      let html_doc = html_doc + "<h1>Summary for " + url + "</h1>"
-      let html_doc = html_doc + "<p><em>Generated via PatLang Pipeline & Ollama</em></p><hr>"
-      let html_doc = html_doc + "<div>" + summary + "</div>"
-      let html_doc = html_doc + "</body></html>"
-      
-      let outfile = sanitize_filename(url)
-      file_write(outfile, html_doc)
-      log_line("[Publisher] Saved report to: " + outfile)
-    else
-      signal_poll(port_id, 200)
-    end
-  end
-end
-
-# Helper to check string inequality safely in PatLang
-make a function called is_not_equal takes a, b returns res
-  return not (a == b)
-end
-
-# Check if we were launched as a specific worker role
-let is_worker = false
-let role = ""
-
-if list_len(args) > 0 then
-  let arg0 = args[0]
-  if arg0 == "crawler" then
-    let is_worker = true
-    let role = "crawler"
-  else if arg0 == "parser" then
-    let is_worker = true
-    let role = "parser"
-  else if arg0 == "summariser" then
-    let is_worker = true
-    let role = "summariser"
-  else if arg0 == "publisher" then
-    let is_worker = true
-    let role = "publisher"
-  end
-end
-
-print("Well, I am here")
-# ===================================================================
-# ROLE DISPATCHER VS ORCHESTRATOR
-# ===================================================================
-if is_worker then
-  # -----------------------------------------------------------------
-  # WORKER BRANCH (Spawned instance)
-  # -----------------------------------------------------------------
-  let port_id = signal_claim(0)
-  signal_allow(["quit"])
-  ctx_set(ctx, "should_stop", "0")
-
-  if port_id >= 0 then
-    if role == "crawler" then
-      run_crawler_loop(ctx, port_id)
-    else if role == "parser" then
-      run_parser_loop(ctx, port_id)
-    else if role == "summariser" then
-      run_summariser_loop(ctx, port_id)
-    else if role == "publisher" then
-      run_publisher_loop(ctx, port_id)
-    end
-  end
-
+let left = vec_len(crawl.frontier) - crawl.next
+if crawl.stopping then
+  print("stopped after " + crawl.done + " pages; " + left + " waiting")
+elif left > 0 then
+  print("crawled " + crawl.done + " pages, the most asked for; " + left + " waiting")
 else
-  # -----------------------------------------------------------------
-  # ORCHESTRATOR BRANCH (Primary execution)
-  # -----------------------------------------------------------------
-  log_line("=====================================================")
-  log_line(" PatLang Queue-Driven Web Summariser Pipeline")
-  log_line("=====================================================")
-
-  # Extract seed URL from CLI (default to example.org if none given)
-  let seed_url = "https://example.org"
-  if list_len(args) > 0 then
-    let seed_url = args[0]
-  end
-
-  log_line("Seed URL specified: " + seed_url)
-
-  # Push seed URL to durable queue
-  queue_push("urls_to_crawl", seed_url)
-  log_line("Pushed seed URL into durable queue 'urls_to_crawl'.")
-
-  # Spawn worker instances of self with explicit role arguments
-  make a function called spawn_role takes role_name returns pid
-    let p = spawn(pat_path(), "--ir-run", self_path(), role_name)
-    log_line("Spawned worker role '" + role_name + "' (PID " + p + ")")
-    return p
-  end
-
-  let p_crawler    = spawn_role("crawler")
-  let p_parser     = spawn_role("parser")
-  let p_summariser = spawn_role("summariser")
-  let p_publisher  = spawn_role("publisher")
-
-  log_line("Pipeline active. Waiting for completion...")
-
-  # Monitor loop
-  let check_count = 0
-  while check_count < 30 do
-    sleep_ms(1000)
-    let check_count = check_count + 1
-  end
-
-  log_line("Shutting down pipeline processes...")
-  signal_send_pid(p_crawler, "quit", "")
-  signal_send_pid(p_parser, "quit", "")
-  signal_send_pid(p_summariser, "quit", "")
-  signal_send_pid(p_publisher, "quit", "")
-
-  wait(p_crawler)
-  wait(p_parser)
-  wait(p_summariser)
-  wait(p_publisher)
-
-  log_line("Pipeline run complete.")
+  print("crawled " + crawl.done + " pages; none waiting")
 end

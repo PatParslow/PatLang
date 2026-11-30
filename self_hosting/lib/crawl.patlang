@@ -1,0 +1,280 @@
+# The pieces of a web crawler (self_hosting/examples/webcrawler.patlang):
+#
+#   crawl_links(html, page_url)   each link's target, absolute, each once
+#   crawl_same_site(url, seed)    whether url has the seed's scheme, host and port
+#   crawl_title(html)             the page's <title>, its spacing tidied
+#   crawl_text(html)              the page's text, without scripts, styles and tags
+#   crawl_set_new() / crawl_set_add(s, x) / crawl_set_has(s, x)   a set of strings
+#
+# A page's text is scanned by regex_vm.patlang, which reads each character in
+# O(1) whatever the page holds, so every function here is linear in the page.
+
+include "includes.patlang"
+include "regex_vm.patlang"
+include "http_client.patlang"
+
+# The five entities a page's text and attributes most often hold.
+make a function called crawl_entities takes text returns out
+  let out = text
+  if str_contains(out, "&") then
+    let out = regex_replace(out, "&lt;", "<")
+    let out = regex_replace(out, "&gt;", ">")
+    let out = regex_replace(out, "&quot;", chr(34))
+    let out = regex_replace(out, "&#39;", "'")
+    let out = regex_replace(out, "&nbsp;", " ")
+    let out = regex_replace(out, "&amp;", "&")
+  end
+  return out
+end
+
+# The page without its comments, scripts and styles: what is left is what a
+# reader sees, and the links a reader can follow.
+make a function called crawl_visible takes html returns out
+  let s = regex_replace(html, "<!--[\\s\\S]*?-->", " ")
+  let s = regex_replace(s, "<[sS][cC][rR][iI][pP][tT][\\s\\S]*?</[sS][cC][rR][iI][pP][tT]\\s*>", " ")
+  return regex_replace(s, "<[sS][tT][yY][lL][eE][\\s\\S]*?</[sS][tT][yY][lL][eE]\\s*>", " ")
+end
+
+# Runs of white space as one space, and none at either end.
+make a function called crawl_tidy takes text returns out
+  return str_trim(regex_replace(text, "\\s+", " "))
+end
+
+# A URL without its fragment.
+make a function called crawl_defrag takes url returns out
+  let at = regex_find(url, "#", 0)
+  if at[0] < 0 then
+    return url
+  end
+  return substr(url, 0, at[0])
+end
+
+# A URL's path with its "." and ".." segments taken out (RFC 3986, 5.2.4):
+# "/a/./b/../c" is "/a/c". The query, if any, is left as it is.
+make a function called crawl_dot_segments takes url returns out
+  let parts = hc_parse_url(url)
+  if parts[0] != "ok" then
+    return url
+  end
+  let target = parts[4]
+  let q = regex_find(target, "\\?", 0)
+  let path = target
+  let query = ""
+  if q[0] >= 0 then
+    let path = substr(target, 0, q[0])
+    let query = substr(target, q[0], str_len(target) - q[0])
+  end
+  if not (str_contains(path, "/./") or str_contains(path, "/../") or str_ends_with(path, "/.") or str_ends_with(path, "/..")) then
+    return url
+  end
+  # the segments after the first "/", each of them, empty ones too
+  let pb = bytes_from_str(path)
+  let segs = []
+  let from = 1
+  let k = 1
+  while k <= bytes_len(pb) do
+    if (k == bytes_len(pb)) or (bytes_get(pb, k) == 47) then
+      let segs = list_push(segs, bytes_to_str(bytes_slice(pb, from, k - from)))
+      let from = k + 1
+    end
+    let k = k + 1
+  end
+  # kept: the first nkept of its entries are the path so far
+  let kept = vec_new()
+  let nkept = 0
+  let i = 0
+  while i < list_len(segs) do
+    let seg = segs[i]
+    let last = i == list_len(segs) - 1
+    let add = seg
+    let adds = true
+    if seg == "." then
+      let add = ""
+      let adds = last
+    elif seg == ".." then
+      if nkept > 0 then
+        let nkept = nkept - 1
+      end
+      let add = ""
+      let adds = last
+    end
+    if adds then
+      if nkept < vec_len(kept) then
+        vec_set(kept, nkept, add)
+      else
+        vec_push(kept, add)
+      end
+      let nkept = nkept + 1
+    end
+    let i = i + 1
+  end
+  let kb = sb_new()
+  let i = 0
+  while i < nkept do
+    sb_push(kb, "/")
+    sb_push(kb, vec_get(kept, i))
+    let i = i + 1
+  end
+  let origin = substr(url, 0, str_len(url) - str_len(crawl_url_target(url)))
+  let joined = sb_str(kb)
+  if joined == "" then
+    let joined = "/"
+  end
+  return origin + joined + query
+end
+
+# The part of a URL from its path on: what follows scheme://host[:port].
+make a function called crawl_url_target takes url returns target
+  let scheme_end = regex_find(url, "://", 0)
+  if scheme_end[0] < 0 then
+    return url
+  end
+  let slash = regex_find(url, "/", scheme_end[1])
+  if slash[0] < 0 then
+    return ""
+  end
+  return substr(url, slash[0], str_len(url) - slash[0])
+end
+
+# The value of an href attribute as matched: href = "v" or href='v'.
+make a function called crawl_href_value takes attr returns value
+  let eq = regex_find(attr, "=", 0)
+  let v = str_trim(substr(attr, eq[1], str_len(attr) - eq[1]))
+  return crawl_entities(substr(v, 1, str_len(v) - 2))
+end
+
+# The targets of a page's links (a, link and area elements' href attributes),
+# outside comments and scripts, each resolved against the page's own URL, without its fragment and with
+# its dot segments taken out, http and https only, each once, in the order
+# they first appear. A link to the page itself counts like any other.
+make a function called crawl_links takes html, page_url returns out
+  require (type_of(html) == "string") and (type_of(page_url) == "string")
+  let links = vec_new()
+  let parts = hc_parse_url(page_url)
+  if parts[0] != "ok" then
+    return []
+  end
+  let seen = crawl_set_new()
+  let q = chr(34)
+  let hrefs = regex_find_all(crawl_visible(html), "[hH][rR][eE][fF]\\s*=\\s*(" + q + "[^" + q + "]*" + q + "|'[^']*')")
+  let i = 0
+  while i < list_len(hrefs) do
+    let v = str_trim(crawl_href_value(hrefs[i]))
+    let web = regex_test(v, "^[hH][tT][tT][pP][sS]?://")
+    let other_scheme = regex_test(v, "^[a-zA-Z][a-zA-Z0-9+.-]*:") and (not web)
+    if web then
+      # a scheme is case-insensitive; the client reads it in lower case
+      let colon = regex_find(v, ":", 0)[0]
+      let v = hc_lower(substr(v, 0, colon)) + substr(v, colon, str_len(v) - colon)
+    end
+    if (v != "") and (substr(v, 0, 1) != "#") and (not other_scheme) then
+      let target = crawl_dot_segments(crawl_defrag(hc_resolve_location(parts, v)))
+      if (hc_parse_url(target)[0] == "ok") and (not crawl_set_has(seen, target)) then
+        crawl_set_add(seen, target)
+        vec_push(links, target)
+      end
+    end
+    let i = i + 1
+  end
+  let out = vec_to_list(links)
+  ensure type_of(out) == "list"
+  return out
+end
+
+# Whether url is on the seed's site: the same scheme, host and port.
+make a function called crawl_same_site takes url, seed returns yes
+  let a = hc_parse_url(url)
+  let b = hc_parse_url(seed)
+  if (a[0] != "ok") or (b[0] != "ok") then
+    return false
+  end
+  return (a[1] == b[1]) and (hc_lower(a[2]) == hc_lower(b[2])) and (a[3] == b[3])
+end
+
+# The page's title: the text of its first title element, "" if it has none.
+make a function called crawl_title takes html returns title
+  let open = regex_find(html, "<[tT][iI][tT][lL][eE][^>]*>", 0)
+  if open[0] < 0 then
+    return ""
+  end
+  let close = regex_find(html, "</[tT][iI][tT][lL][eE]", open[1])
+  if close[0] < 0 then
+    return ""
+  end
+  return crawl_tidy(crawl_entities(substr(html, open[1], close[0] - open[1])))
+end
+
+# The page's text: comments, scripts and styles gone, each tag a space,
+# entities read, and the spacing tidied.
+make a function called crawl_text takes html returns text
+  let s = regex_replace(crawl_visible(html), "<[^>]*>", " ")
+  return crawl_tidy(crawl_entities(s))
+end
+
+# ---- a set of strings, found by str_hash ----
+#
+# [count, buckets]: the buckets double when they hold two strings each on
+# average, so adding and finding cost about the same however large it grows.
+
+make a function called crawl_set_new returns s
+  let s = vec_new()
+  vec_push(s, 0)
+  vec_push(s, crawl_buckets(16))
+  return s
+end
+
+make a function called crawl_buckets takes n returns buckets
+  let buckets = vec_new()
+  let i = 0
+  while i < n do
+    vec_push(buckets, vec_new())
+    let i = i + 1
+  end
+  return buckets
+end
+
+make a function called crawl_bucket takes buckets, x returns bucket
+  return vec_get(buckets, word_and(str_hash(x), vec_len(buckets) - 1))
+end
+
+make a function called crawl_set_has takes s, x returns yes
+  let bucket = crawl_bucket(vec_get(s, 1), x)
+  let i = 0
+  while i < vec_len(bucket) do
+    if vec_get(bucket, i) == x then
+      return true
+    end
+    let i = i + 1
+  end
+  return false
+end
+
+# Adds x; whether it was new.
+make a function called crawl_set_add takes s, x returns added
+  if crawl_set_has(s, x) then
+    return false
+  end
+  let buckets = vec_get(s, 1)
+  if vec_get(s, 0) >= 2 * vec_len(buckets) then
+    let bigger = crawl_buckets(2 * vec_len(buckets))
+    let b = 0
+    while b < vec_len(buckets) do
+      let old = vec_get(buckets, b)
+      let k = 0
+      while k < vec_len(old) do
+        vec_push(crawl_bucket(bigger, vec_get(old, k)), vec_get(old, k))
+        let k = k + 1
+      end
+      let b = b + 1
+    end
+    vec_set(s, 1, bigger)
+    let buckets = bigger
+  end
+  vec_push(crawl_bucket(buckets, x), x)
+  vec_set(s, 0, vec_get(s, 0) + 1)
+  return true
+end
+
+make a function called crawl_set_size takes s returns n
+  return vec_get(s, 0)
+end

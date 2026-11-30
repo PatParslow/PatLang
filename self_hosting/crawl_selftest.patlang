@@ -1,0 +1,172 @@
+# Selftest for lib/crawl.patlang and examples/webcrawler.patlang (GitHub
+# #272, stage 5).
+#
+# Given HTML with links of each form, when the library reads them, then each
+# target is absolute, without its fragment or dot segments, http or https,
+# and listed once; a title and a page's text come out with tags, scripts,
+# styles and comments gone and entities read.
+#
+# Given a site of five pages served by a thread of this program, one of them
+# missing and one a stylesheet, when the crawler runs on it as a program of
+# its own, interpreted and compiled, then it fetches each once, breadth
+# first, follows no link off the site or to another scheme, records the
+# missing page's 404, and writes each page's text.
+#
+# When the crawler is waiting between pages (a delay far longer than the
+# test), then status gives its progress and quit stops it; a frontier line
+# cut short, as a crash would leave it, is skipped; and run again on the
+# same directory it fetches only the pages left, so each page is in the
+# index once.
+
+include "lib/includes.patlang"
+include "lib/gherkin.patlang"
+include "lib/crawl.patlang"
+include "lib/program_run.patlang"
+include "lib/signals.patlang"
+include "lib/signal_discovery.patlang"
+
+make a function called crlf returns t
+  return chr(13) + chr(10)
+end
+
+# The path a request asks for, "" if the connection closes first.
+make a function called request_path takes conn returns path
+  let buf = bytes_new(0)
+  while hc_find_blank_line(buf, 0) < 0 do
+    let r = tcp_read_status(conn, 10000)
+    if r[1] != "data" then
+      return ""
+    end
+    bytes_extend(buf, bytes_from_str(r[0]))
+  end
+  let sp1 = 0
+  while bytes_get(buf, sp1) != 32 do
+    let sp1 = sp1 + 1
+  end
+  let sp2 = sp1 + 1
+  while bytes_get(buf, sp2) != 32 do
+    let sp2 = sp2 + 1
+  end
+  return bytes_to_str(bytes_slice(buf, sp1 + 1, sp2 - sp1 - 1))
+end
+
+make a function called respond takes conn, status, ctype, body returns done
+  tcp_try_write(conn, "HTTP/1.1 " + status + crlf() + "Content-Type: " + ctype + crlf() + "Content-Length: " + str_len(body) + crlf() + crlf() + body)
+  tcp_close(conn)
+  return true
+end
+
+make a function called page takes title, body returns html
+  return "<!doctype html><html><head><title>" + title + "</title><style>p { color: red }</style></head><body>" + body + "</body></html>"
+end
+
+# Answers one request: false once it was /stop.
+make a function called serve_one takes conn returns more
+  let path = request_path(conn)
+  let q = chr(34)
+  if path == "/" then
+    respond(conn, "200 OK", "text/html; charset=utf-8", page("Home", "<p>Welcome home.</p><a href=" + q + "a.html" + q + ">A</a> <a href='/b.html#part'>B</a> <a href=" + q + "./c/../a.html" + q + ">A again</a> <a href=" + q + "http://elsewhere.example/x" + q + ">away</a> <a href=" + q + "mailto:someone@example.org" + q + ">mail</a> <a href=" + q + "missing.html" + q + ">gone</a> <link rel=" + q + "stylesheet" + q + " href=" + q + "style.css" + q + "><!-- <a href=" + q + "hidden.html" + q + "> -->"))
+  elif path == "/a.html" then
+    respond(conn, "200 OK", "text/html", page("A &amp; B", "<p>Page   A</p><script>var x = 1 < 2;</script><a href=" + q + "b.html" + q + ">B</a><a href=" + q + "/" + q + ">home</a>"))
+  elif path == "/b.html" then
+    respond(conn, "200 OK", "text/html", page("B", "<p>Page B &lt;3</p><a href=" + q + "/" + q + ">home</a>"))
+  elif path == "/style.css" then
+    respond(conn, "200 OK", "text/css", "p { color: red }")
+  elif path == "/stop" then
+    respond(conn, "200 OK", "text/plain", "done")
+    return false
+  else
+    respond(conn, "404 Not Found", "text/plain", "not here")
+  end
+  return true
+end
+
+make a function called file_lines takes path returns lines
+  if not file_exists(path) then
+    return []
+  end
+  return split_lines(read_file(path))
+end
+
+let ctx = ctx_new()
+
+# ---- the library ----
+
+let html = "<a href=" + chr(34) + "x.html#top" + chr(34) + "></a><A HREF='/y/./z/../w.html?q=1&amp;r=2'></A><a href=" + chr(34) + "#here" + chr(34) + "></a><a href=" + chr(34) + "javascript:void(0)" + chr(34) + "></a><a href=" + chr(34) + "HTTPS://Other.example/p" + chr(34) + "></a><a href=" + chr(34) + "x.html" + chr(34) + "></a><a href=" + chr(34) + "../up.html" + chr(34) + "></a>"
+expect(ctx, "links resolved, without fragments and dot segments, the scheme in lower case, each once", crawl_links(html, "http://site.example/dir/page.html"), ["http://site.example/dir/x.html", "http://site.example/y/w.html?q=1&r=2", "https://Other.example/p", "http://site.example/up.html"])
+expect(ctx, "no links from comments or scripts", crawl_links("<!-- <a href='c.html'> --><script>w('<a href=" + chr(34) + "s.html" + chr(34) + ">')</script><a href='v.html'>", "http://site.example/"), ["http://site.example/v.html"])
+expect(ctx, "no links in a page with none", crawl_links("<p>plain</p>", "http://site.example/"), [])
+expect(ctx, "a .. above the root stays at the root", crawl_dot_segments("http://h/../../a"), "http://h/a")
+expect(ctx, "a path ending in .. keeps its slash", crawl_dot_segments("http://h:8080/a/b/.."), "http://h:8080/a/")
+expect(ctx, "the same site: scheme, host and port", [crawl_same_site("http://H.example/a", "http://h.example/"), crawl_same_site("https://h.example/a", "http://h.example/"), crawl_same_site("http://h.example:81/", "http://h.example/")], [true, false, false])
+expect(ctx, "a title, its entities read and its spacing tidied", crawl_title("<html><head><TITLE lang=en>\n  Fish &amp;\tChips </TITLE></head></html>"), "Fish & Chips")
+expect(ctx, "no title", crawl_title("<p>none</p>"), "")
+expect(ctx, "a page's text", crawl_text("<html><head><style>p{}</style><script>if (a < b) {}</script></head><body><!-- note --><p>One &lt;two&gt;</p>\n<p>three</p></body></html>"), "One <two> three")
+let s = crawl_set_new()
+let i = 0
+while i < 1000 do
+  crawl_set_add(s, "u" + i)
+  let i = i + 1
+end
+expect(ctx, "a set of 1000 strings holds each once", [crawl_set_size(s), crawl_set_has(s, "u999"), crawl_set_has(s, "u1000"), crawl_set_add(s, "u5")], [1000, true, false, false])
+
+# ---- the crawler, on a site served here ----
+
+let port = tcp_listen(0)
+let server = thread_spawn(|| do
+  let going = true
+  while going do
+    let conn = tcp_accept(port)
+    let going = serve_one(conn)
+  end
+  return true
+end)
+let base = "http://127.0.0.1:" + port
+let prog = "self_hosting/examples/webcrawler.patlang"
+let want = ["1" + chr(9) + base + "/" + chr(9) + "200" + chr(9) + "Home", "2" + chr(9) + base + "/a.html" + chr(9) + "200" + chr(9) + "A & B", "3" + chr(9) + base + "/b.html" + chr(9) + "200" + chr(9) + "B", "4" + chr(9) + base + "/missing.html" + chr(9) + "404" + chr(9), "5" + chr(9) + base + "/style.css" + chr(9) + "200" + chr(9)]
+
+let out1 = spec_out() + "/crawl_interpreted"
+let r = run_interpreted_with(prog, [base + "/", "--out", out1, "--delay-ms", "0", "--name", "crawl_test_a_" + port])
+expect(ctx, "interpreted: the crawl ends with all five pages", [r[0], printed(r[1], "crawled 5 pages; none waiting" + chr(10))], [true, true])
+expect(ctx, "interpreted: the index, breadth first", file_lines(out1 + "/index.tsv"), want)
+expect(ctx, "the home page's text", file_lines(out1 + "/pages/1.txt"), ["Home Welcome home. A B A again away mail gone"])
+expect(ctx, "page A's text, its script gone", file_lines(out1 + "/pages/2.txt"), ["A & B Page A B home"])
+expect(ctx, "the stylesheet as it came", read_file(out1 + "/pages/5.txt"), "p { color: red }")
+
+let out2 = spec_out() + "/crawl_compiled"
+let r = run_compiled_with(prog, spec_out() + "/webcrawler.exe", [base + "/", "--out", out2, "--delay-ms", "0", "--name", "crawl_test_b_" + port])
+expect(ctx, "compiled: the crawl ends with all five pages", [r[0], printed(r[1], "crawled 5 pages; none waiting" + chr(10))], [true, true])
+expect(ctx, "compiled: the same index", file_lines(out2 + "/index.tsv"), want)
+
+# ---- watched, stopped, and started again ----
+
+let out3 = spec_out() + "/crawl_stopped"
+let name = "crawl_test_c_" + port
+let pid = spawn("self_hosting/build/v2_interp.exe", prog, base + "/", "--out", out3, "--delay-ms", "600000", "--name", name)
+# it announces itself after reading its logs, before the first page
+let found = ["", []]
+while (found[0] == "") and is_alive(pid) do
+  sleep_ms(50)
+  let found = signal_discover_one(name, 600000)
+end
+expect(ctx, "the crawler announced itself", found[0] != "", true)
+let cport = to_num(found[0])
+# the first page done, it waits: status says so
+let status = signal_query(cport, "status", "")
+while str_starts_with(status, "pages 0") and is_alive(pid) do
+  sleep_ms(50)
+  let status = signal_query(cport, "status", "")
+end
+expect(ctx, "status while it waits after the first page", status, "pages 1, waiting 4, at -")
+expect(ctx, "quit is answered", signal_query(cport, "quit", ""), "stopping")
+expect(ctx, "it stops, exiting 0", wait(pid), 0)
+expect(ctx, "one page done when it stopped", list_len(file_lines(out3 + "/index.tsv")), 1)
+# a crash in the middle of a frontier line
+append_file(out3 + "/frontier.log", base + "/cut-sho")
+let r = run_interpreted_with(prog, [base + "/", "--out", out3, "--delay-ms", "0", "--name", name])
+expect(ctx, "started again, it does the four pages left", [r[0], printed(r[1], "crawled 5 pages; none waiting" + chr(10))], [true, true])
+expect(ctx, "each page in the index once", file_lines(out3 + "/index.tsv"), want)
+
+http_get(base + "/stop")
+thread_result(server)
+ctx_report(ctx)

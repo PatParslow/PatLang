@@ -66,7 +66,22 @@ Already there to reuse:
 - Cost: a handshake is mostly the public-key checks on modints whose modulus
   is not a power of two (#285); sealing costs about 146,000 cycles a byte with
   ChaCha20-Poly1305 and 172,000 with AES-128-GCM, compiled.
-- Stage 5, the crawler, is next.
+- Stage 5, the crawler, is done (2026-11-29). `self_hosting/examples/webcrawler.patlang`
+  is a v2 program on `lib/crawl.patlang` (links outside comments and scripts,
+  resolved, without fragments or dot segments; titles; text), `http_client` and
+  `regex_vm`. It answers `status` and `quit` while a page is fetched on a thread,
+  and resumes from two append-only logs in its output directory (the frontier,
+  and the index of pages done), so a stopped or crashed crawl goes on without
+  fetching a finished page twice. `lib/queue.patlang` was not used: it rereads
+  every message of a topic on each call, which over a crawl is quadratic.
+  `crawl_selftest` crawls a five-page site served by a thread of the test,
+  interpreted and compiled, and stops and resumes it; the site is plain HTTP on
+  loopback rather than `openssl s_server`, since HTTPS itself is `server.feature`'s
+  and the crawl does not depend on the scheme. A crawl's cost is mostly
+  `regex_vm`: about 10 billion cycles for the four passes over a 26 KB page,
+  linear in the page (four times the page, four times the cycles). The matcher no
+  longer allocates per character (1.5 times faster); what remains is the cost of
+  each runtime call (#285).
 
 ## Status (2026-11-22)
 - Done before Stage 2: modints modulo 2^k held as words (e43d710e); SHA-512
