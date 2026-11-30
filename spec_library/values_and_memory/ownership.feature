@@ -31,6 +31,11 @@ Feature: five ownership rules, and no others (spec 2.2)
     When their generated code is inspected
     Then the first tests no type word's heap bit, the second still does, and they print 342 and 4
 
+  Scenario: an operator on two values known to be ints is the machine operation alone
+    Given a function comparing and or-ing locals set only from machine words, and one comparing a local set on one path only
+    When their generated code is inspected
+    Then the first calls no operator's function, the second still calls op_lt, and they print 10, 11 and false, then stop
+
   Scenario: every ownership fact the compiler uses comes from these rules
     Given the compiler's source
     When it is searched for lists of runtime function names

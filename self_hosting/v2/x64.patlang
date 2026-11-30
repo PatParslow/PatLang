@@ -308,6 +308,93 @@ make a function called xv_op takes b, op, d, a, c, n, plus_events returns done
   return true
 end
 
+# a op b where both are known to be ints (xv_kind_analysis): the int path of
+# xv_op with no test of a type word. A comparison or bitwise operator is the
+# machine operation alone. + - * still take the runtime's function on an
+# overflow (and + on int's event flag), % on a zero divisor, and / when the
+# quotient is not exact.
+make a function called xv_op_known takes b, op, d, a, c, n, plus_events returns done
+  let slow = ".op_slow_" + n
+  let done = ".op_done_" + n
+  xv_line(b, "mov rax, " + xv_d(a))
+  xv_line(b, "mov rcx, " + xv_d(c))
+  if xv_is_cmp(op) then
+    xv_line(b, "cmp rax, rcx")
+    xv_line(b, "mov rax, 1")
+    xv_line(b, xv_cmp_jump(op) + " " + done + "_t")
+    xv_line(b, "mov rax, 0")
+    sb_push(b, done + "_t:" + xv_nl())
+    xv_line(b, "mov rcx, 1")
+    xv_line(b, "mov " + xv_t(d) + ", rcx")
+    xv_line(b, "mov " + xv_d(d) + ", rax")
+    return true
+  end
+  if xv_op_machine_only(op) then
+    if op == "band" then
+      xv_line(b, "and rax, rcx")
+    elif op == "bor" then
+      xv_line(b, "or rax, rcx")
+    elif op == "bxor" then
+      xv_line(b, "xor rax, rcx")
+    elif op == "shl" then
+      xv_line(b, "shl rax, cl")
+    else
+      xv_line(b, "sar rax, cl")
+    end
+    return xv_store_int(b, d)
+  end
+  if op == "%" then
+    # a zero divisor takes the slow path, which reports it
+    xv_line(b, "test rcx, rcx")
+    xv_line(b, "jz " + slow)
+    xv_line(b, "cqo")
+    xv_line(b, "idiv rcx")
+    xv_line(b, "mov rax, rdx")
+  elif op == "/" then
+    # as xv_op: a zero divisor, a remainder and the least int over -1 take
+    # the slow path
+    let go = ".op_divgo_" + n
+    xv_line(b, "test rcx, rcx")
+    xv_line(b, "jz " + slow)
+    xv_line(b, "mov rdx, 1")
+    xv_line(b, "add rdx, rcx")
+    xv_line(b, "jne " + go)
+    xv_line(b, "neg rax")
+    xv_line(b, "jo " + slow)
+    xv_store_int(b, d)
+    xv_line(b, "jmp " + done)
+    sb_push(b, go + ":" + xv_nl())
+    xv_line(b, "cqo")
+    xv_line(b, "idiv rcx")
+    xv_line(b, "test rdx, rdx")
+    xv_line(b, "jne " + slow)
+  else
+    if ((op == "+") or (op == "a+")) and plus_events then
+      xv_line(b, "lea rdx, [rel v2_runtime_state]")
+      xv_line(b, "mov rdx, [rdx+2064]")
+      xv_line(b, "test rdx, rdx")
+      xv_line(b, "jne " + slow)
+    end
+    if (op == "+") or (op == "q+") or (op == "a+") then
+      xv_line(b, "add rax, rcx")
+    elif op == "-" then
+      xv_line(b, "sub rax, rcx")
+    elif op == "*" then
+      xv_line(b, "imul rax, rcx")
+    else
+      xv_line(b, "; no int path for " + op)
+      xv_line(b, "jmp " + slow)
+    end
+    xv_line(b, "jo " + slow)
+  end
+  xv_store_int(b, d)
+  xv_line(b, "jmp " + done)
+  sb_push(b, slow + ":" + xv_nl())
+  xv_call(b, xv_op_fn(op), [a, c], d)
+  sb_push(b, done + ":" + xv_nl())
+  return true
+end
+
 # a op b for two modints modulo one 2^k held as words (runtime numbers.patlang,
 # spec 2.1): class 15, k in bits 40 to 46 of the type word, the residue the
 # data word. The machine operation, then the k low bits kept; == and != on the
@@ -583,6 +670,34 @@ make a function called xv_un takes b, op, d, a, n returns done
     sb_push(b, slow + ":" + xv_nl())
     xv_call(b, "op_not", [a], d)
   end
+  sb_push(b, done + ":" + xv_nl())
+  return true
+end
+
+# A unary operator on an operand known to be of the kind it wants
+# (xv_kind_analysis): bnot and not are the machine operation alone; - takes
+# op_neg on an overflow.
+make a function called xv_un_known takes b, op, d, a, n returns done
+  xv_line(b, "mov rax, " + xv_d(a))
+  if op == "bnot" then
+    xv_line(b, "not rax")
+    return xv_store_int(b, d)
+  end
+  if op == "not" then
+    xv_line(b, "xor rax, 1")
+    xv_line(b, "mov rcx, 1")
+    xv_line(b, "mov " + xv_t(d) + ", rcx")
+    xv_line(b, "mov " + xv_d(d) + ", rax")
+    return true
+  end
+  let slow = ".un_slow_" + n
+  let done = ".un_done_" + n
+  xv_line(b, "neg rax")
+  xv_line(b, "jo " + slow)
+  xv_store_int(b, d)
+  xv_line(b, "jmp " + done)
+  sb_push(b, slow + ":" + xv_nl())
+  xv_call(b, "op_neg", [a], d)
   sb_push(b, done + ":" + xv_nl())
   return true
 end
@@ -1297,79 +1412,543 @@ make a function called xv_facts_used takes facts returns used
   return [v2_contains(facts[0], "added") or v2_contains(facts[0], "added_to")]
 end
 
-# Whether an instruction's result is always an inline value, whatever its
-# operands hold: a literal (a string literal's heap bit is clear), a machine
-# primitive's word or bool, an extern's word, or a cleared slot. Three
-# primitives give a value from memory or from two words, which may be counted.
-make a function called xv_writes_inline takes ins returns yes
+# ---- what the compiler knows of each slot's values (spec 2.2, rule 5) ----
+#
+# A kind is a set of bits: 1 unit, 2 a bool, 4 an int, 8 another inline value
+# (a float, a string literal, an extern's word), 16 any value, perhaps a
+# counted one or the unwinding mark. A slot's kind joins what every write to
+# it can give; a clear gives unit.
+#
+# An operand is known to be an int at an instruction when every write to its
+# slot but a clear gives an int, and on every path to the instruction some
+# such write comes after the slot's last clear or move out of it. A let on
+# one path only leaves its slot unit on the other, so it is not known there.
+# An operator on two operands known to be ints is the machine operation
+# alone: a comparison then gives a bool and a bitwise operator an int, with no
+# call that could give anything else.
+
+# Whether an instruction writes its first operand.
+make a function called xv_writes_slot takes op returns yes
+  return (op != "label") and (op != "jump") and (op != "branch") and (op != "return") and (op != "retain") and (op != "release") and (op != "unwound") and (op != "unwind")
+end
+
+# Whether an instruction ends a block of the flow analysis: it jumps, or may.
+make a function called xv_ends_block takes op returns yes
+  return (op == "jump") or (op == "branch") or (op == "return") or (op == "unwind") or (op == "unwound")
+end
+
+make a function called xv_is_cmp takes op returns yes
+  return (op == "<") or (op == ">") or (op == "<=") or (op == ">=") or (op == "==") or (op == "!=")
+end
+
+# The operator gives its result by a machine operation alone, when both
+# operands are ints: never a call.
+make a function called xv_op_machine_only takes op returns yes
+  return xv_is_cmp(op) or (op == "band") or (op == "bor") or (op == "bxor") or (op == "shl") or (op == "shr")
+end
+
+# The slots an operator or unary instruction reads.
+make a function called xv_operands takes ins returns slots
+  if ins[0] == "op" then
+    return [ins[3], ins[4]]
+  end
+  if ins[0] == "un" then
+    return [ins[3]]
+  end
+  return []
+end
+
+# The kind an instruction's write gives (not a clear's: unit). kinds: each
+# slot's kind so far; known: whether each operand is known to be of the kind
+# its operator wants (xv_kind_analysis).
+make a function called xv_write_kind takes ins, kinds, known returns k
   let op = ins[0]
-  if (op == "const") or (op == "extern") or (op == "externf") or (op == "clear") then
-    return true
+  if op == "const" then
+    if ins[2] == "int" then
+      return 4
+    end
+    if ins[2] == "bool" then
+      return 2
+    end
+    if ins[2] == "unit" then
+      return 1
+    end
+    return 8
+  end
+  if (op == "extern") or (op == "externf") then
+    return 8
   end
   if op == "prim" then
     let name = ins[2]
-    return (name != "value_make") and (name != "mem_load_value") and (name != "mem_take_value")
+    if (name == "value_make") or (name == "mem_load_value") or (name == "mem_take_value") then
+      return 16
+    end
+    if (name == "ct_secret") or (name == "ct_public") or (name == "ct_reveal") or (name == "ct_declassify") then
+      return 1
+    end
+    if (name == "mem_store") or (name == "mem_store_byte") or (name == "mem_store_value") or (name == "mem_init_value") then
+      return 1
+    end
+    if name == "value_live" then
+      return 2
+    end
+    # every other primitive's result is a machine word, an int (xv_prim)
+    return 4
   end
-  return false
+  if (op == "copy") or (op == "move") then
+    return vec_get(kinds, ins[2])
+  end
+  if (op == "op") and known then
+    if xv_is_cmp(ins[2]) then
+      return 2
+    end
+    if xv_op_machine_only(ins[2]) then
+      return 4
+    end
+  end
+  if (op == "un") and known then
+    if ins[2] == "bnot" then
+      return 4
+    end
+    if ins[2] == "not" then
+      return 2
+    end
+  end
+  return 16
 end
 
-# For each slot, whether it only ever holds an inline value (spec 2.2, rule 5):
-# it is written, every write to it is inline (xv_writes_inline) or a copy or
-# move from such a slot, and it is no parameter, which its caller wrote. Its
-# retains and releases then do nothing, so none is emitted. Order does not
-# matter: a slot is inline only if each of its writes is.
-make a function called xv_inline_slots takes func returns inline
-  require ir_well_formed(func, true)
-  let nslots = ir_fn_nslots(func)
-  let written = vec_new()
-  let bad = vec_new()
-  let k = 0
-  while k < nslots do
-    vec_push(written, false)
-    vec_push(bad, k < ir_fn_nparams(func))
-    let k = k + 1
+# The kind an operand must have for its unary or binary instruction to be
+# done on machine words: a bool for not, an int otherwise.
+make a function called xv_wanted_kind takes ins returns k
+  if (ins[0] == "un") and (ins[2] == "not") then
+    return 2
   end
-  let from = vec_new()
-  let into = vec_new()
+  return 4
+end
+
+# For each instruction, whether every slot it reads as an operand (an op's
+# or un's) has been written, by something other than a clear, on every path
+# to it since that slot's last clear or move out of it.
+#
+# Most operands are temporaries written just before they are read, in the
+# same block, so a walk of each block settles them. Only a slot read in a
+# block before that block writes it (a variable) takes part in the flow
+# analysis between blocks: a must analysis over bit sets of those slots
+# alone, 62 to a word.
+make a function called xv_assigned_operands takes func returns ok
+  require ir_well_formed(func, true)
   let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let nslots = ir_fn_nslots(func)
+  let nparams = ir_fn_nparams(func)
+  let ok = vec_new()
   let i = 0
-  while i < list_len(instrs) do
-    let ins = instrs[i]
-    let op = ins[0]
-    let writes = (op != "label") and (op != "jump") and (op != "branch") and (op != "return") and (op != "retain") and (op != "release") and (op != "unwound") and (op != "unwind")
-    if writes then
-      let d = ins[1]
-      vec_set(written, d, true)
-      if (op == "copy") or (op == "move") then
-        vec_push(from, ins[2])
-        vec_push(into, d)
-      elif not xv_writes_inline(ins) then
-        vec_set(bad, d, true)
+  while i < n do
+    vec_push(ok, false)
+    let i = i + 1
+  end
+  # blocks: each starts at the first instruction, at a label, and after an
+  # instruction that ends one
+  let starts = vec_new()
+  let block_of_label = vec_new()
+  let i = 0
+  while i < n do
+    let begins = (i == 0) or (instrs[i][0] == "label")
+    if (i > 0) and xv_ends_block(instrs[i - 1][0]) then
+      let begins = true
+    end
+    if begins then
+      vec_push(starts, i)
+    end
+    if instrs[i][0] == "label" then
+      let lab = instrs[i][1]
+      while vec_len(block_of_label) <= lab do
+        vec_push(block_of_label, 0 - 1)
       end
+      vec_set(block_of_label, lab, vec_len(starts) - 1)
     end
     let i = i + 1
   end
-  # a copy of a slot that may hold a counted value may hold one too
+  let nb = vec_len(starts)
+  # the last event of each slot in the block being walked: ev_block, the
+  # block it was in; ev_set, a write (true) or a clear or move out (false)
+  let ev_block = vec_new()
+  let ev_set = vec_new()
+  let bit = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_push(ev_block, 0 - 1)
+    vec_push(ev_set, false)
+    vec_push(bit, 0 - 1)
+    let s = s + 1
+  end
+  # first walk: operands settled within their block, and the slots that
+  # need the flow analysis
+  let nbits = 0
+  let blk = 0
+  while blk < nb do
+    let first = vec_get(starts, blk)
+    let last = n
+    if blk + 1 < nb then
+      let last = vec_get(starts, blk + 1)
+    end
+    let j = first
+    while j < last do
+      let ins = instrs[j]
+      let reads = xv_operands(ins)
+      let all_set = true
+      let r = 0
+      while r < list_len(reads) do
+        let rs = reads[r]
+        let here = (vec_get(ev_block, rs) == blk) and vec_get(ev_set, rs)
+        if not here then
+          let all_set = false
+          if (vec_get(ev_block, rs) != blk) and (rs >= nparams) and (vec_get(bit, rs) < 0) then
+            vec_set(bit, rs, nbits)
+            let nbits = nbits + 1
+          end
+        end
+        let r = r + 1
+      end
+      vec_set(ok, j, all_set)
+      let op = ins[0]
+      if op == "clear" then
+        vec_set(ev_block, ins[1], blk)
+        vec_set(ev_set, ins[1], false)
+      elif xv_writes_slot(op) then
+        vec_set(ev_block, ins[1], blk)
+        vec_set(ev_set, ins[1], true)
+        if op == "move" then
+          vec_set(ev_block, ins[2], blk)
+          vec_set(ev_set, ins[2], false)
+        end
+      end
+      let j = j + 1
+    end
+    let blk = blk + 1
+  end
+  if nbits == 0 then
+    ensure vec_len(ok) == n
+    return ok
+  end
+  let nwords = word_div(nbits + 61, 62)
+  # each block's effect on the tracked slots: gen (written last) and kill
+  # (cleared or moved out last), as bit sets
+  let gens = vec_new()
+  let kills = vec_new()
+  let succs = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_set(ev_block, s, 0 - 1)
+    let s = s + 1
+  end
+  let blk = 0
+  while blk < nb do
+    let first = vec_get(starts, blk)
+    let last = n
+    if blk + 1 < nb then
+      let last = vec_get(starts, blk + 1)
+    end
+    let g = xv_bits_new(nwords, 0)
+    let kl = xv_bits_new(nwords, 0)
+    let touched = vec_new()
+    let j = first
+    while j < last do
+      let ins = instrs[j]
+      let op = ins[0]
+      if op == "clear" then
+        xv_track_event(ev_block, ev_set, touched, blk, ins[1], false)
+      elif xv_writes_slot(op) then
+        xv_track_event(ev_block, ev_set, touched, blk, ins[1], true)
+        if op == "move" then
+          xv_track_event(ev_block, ev_set, touched, blk, ins[2], false)
+        end
+      end
+      let j = j + 1
+    end
+    let t = 0
+    while t < vec_len(touched) do
+      let ts = vec_get(touched, t)
+      let tb = vec_get(bit, ts)
+      if tb >= 0 then
+        if vec_get(ev_set, ts) then
+          xv_bits_set(g, tb)
+        else
+          xv_bits_set(kl, tb)
+        end
+      end
+      let t = t + 1
+    end
+    vec_push(gens, g)
+    vec_push(kills, kl)
+    # where it goes on
+    let tail = instrs[last - 1]
+    let targets = []
+    if tail[0] == "jump" then
+      let targets = [vec_get(block_of_label, tail[1])]
+    elif tail[0] == "branch" then
+      let targets = [vec_get(block_of_label, tail[2]), vec_get(block_of_label, tail[3])]
+    elif tail[0] == "unwound" then
+      let targets = [vec_get(block_of_label, tail[2])]
+      if blk + 1 < nb then
+        let targets = list_push(targets, blk + 1)
+      end
+    elif (tail[0] != "return") and (tail[0] != "unwind") and (blk + 1 < nb) then
+      let targets = [blk + 1]
+    end
+    vec_push(succs, targets)
+    let blk = blk + 1
+  end
+  # ins_of[b]: what is certainly written on entry to block b, once a path
+  # reaches it (reached). Entry: nothing tracked is written.
+  let ins_of = vec_new()
+  let reached = vec_new()
+  let blk = 0
+  while blk < nb do
+    vec_push(ins_of, [])
+    vec_push(reached, blk == 0)
+    let blk = blk + 1
+  end
+  vec_set(ins_of, 0, xv_bits_new(nwords, 0))
   let changed = true
   while changed do
     let changed = false
-    let e = 0
-    while e < vec_len(from) do
-      if vec_get(bad, vec_get(from, e)) and (not vec_get(bad, vec_get(into, e))) then
-        vec_set(bad, vec_get(into, e), true)
-        let changed = true
+    let blk = 0
+    while blk < nb do
+      let in_b = vec_get(ins_of, blk)
+      if vec_get(reached, blk) then
+        let out = xv_bits_new(nwords, 0)
+        let w = 0
+        while w < nwords do
+          let v = word_or(word_and(vec_get(in_b, w), word_xor(vec_get(vec_get(kills, blk), w), 0 - 1)), vec_get(vec_get(gens, blk), w))
+          vec_set(out, w, v)
+          let w = w + 1
+        end
+        let targets = vec_get(succs, blk)
+        let e = 0
+        while e < list_len(targets) do
+          let nxt = targets[e]
+          let cur = vec_get(ins_of, nxt)
+          if not vec_get(reached, nxt) then
+            vec_set(ins_of, nxt, xv_bits_copy(out))
+            vec_set(reached, nxt, true)
+            let changed = true
+          else
+            let w2 = 0
+            while w2 < nwords do
+              let meet = word_and(vec_get(cur, w2), vec_get(out, w2))
+              if meet != vec_get(cur, w2) then
+                vec_set(cur, w2, meet)
+                let changed = true
+              end
+              let w2 = w2 + 1
+            end
+          end
+          let e = e + 1
+        end
       end
-      let e = e + 1
+      let blk = blk + 1
+    end
+  end
+  # second walk: an operand not settled in its block is written when its bit
+  # is set on entry and the block has not cleared it before the read
+  let s = 0
+  while s < nslots do
+    vec_set(ev_block, s, 0 - 1)
+    let s = s + 1
+  end
+  let blk = 0
+  while blk < nb do
+    let in_b = vec_get(ins_of, blk)
+    let first = vec_get(starts, blk)
+    let last = n
+    if blk + 1 < nb then
+      let last = vec_get(starts, blk + 1)
+    end
+    let j = first
+    while j < last do
+      let ins = instrs[j]
+      if (not vec_get(ok, j)) and vec_get(reached, blk) then
+        let reads = xv_operands(ins)
+        let all_set = list_len(reads) > 0
+        let r = 0
+        while r < list_len(reads) do
+          let rs = reads[r]
+          let is_set = false
+          if vec_get(ev_block, rs) == blk then
+            let is_set = vec_get(ev_set, rs)
+          elif vec_get(bit, rs) >= 0 then
+            let is_set = xv_bits_has(in_b, vec_get(bit, rs))
+          end
+          if not is_set then
+            let all_set = false
+          end
+          let r = r + 1
+        end
+        vec_set(ok, j, all_set)
+      end
+      let op = ins[0]
+      if op == "clear" then
+        vec_set(ev_block, ins[1], blk)
+        vec_set(ev_set, ins[1], false)
+      elif xv_writes_slot(op) then
+        vec_set(ev_block, ins[1], blk)
+        vec_set(ev_set, ins[1], true)
+        if op == "move" then
+          vec_set(ev_block, ins[2], blk)
+          vec_set(ev_set, ins[2], false)
+        end
+      end
+      let j = j + 1
+    end
+    let blk = blk + 1
+  end
+  ensure vec_len(ok) == n
+  return ok
+end
+
+# Records a slot's latest event in a block, and the slot once per block.
+make a function called xv_track_event takes ev_block, ev_set, touched, blk, s, is_set returns done
+  if vec_get(ev_block, s) != blk then
+    vec_push(touched, s)
+    vec_set(ev_block, s, blk)
+  end
+  vec_set(ev_set, s, is_set)
+  return true
+end
+
+make a function called xv_bits_new takes nwords, fill returns bits
+  let bits = vec_new()
+  let w = 0
+  while w < nwords do
+    vec_push(bits, fill)
+    let w = w + 1
+  end
+  return bits
+end
+
+make a function called xv_bits_copy takes src returns bits
+  let bits = vec_new()
+  let w = 0
+  while w < vec_len(src) do
+    vec_push(bits, vec_get(src, w))
+    let w = w + 1
+  end
+  return bits
+end
+
+make a function called xv_bits_set takes bits, k returns done
+  let w = word_div(k, 62)
+  vec_set(bits, w, word_or(vec_get(bits, w), word_shl(1, word_rem(k, 62))))
+  return true
+end
+
+make a function called xv_bits_has takes bits, k returns yes
+  return word_and(vec_get(bits, word_div(k, 62)), word_shl(1, word_rem(k, 62))) != 0
+end
+
+# [inline, known, plain_branch]:
+# - inline: for each slot, whether it only ever holds an inline value: it is
+#   written, and no write to it, a clear's included, can give a counted value
+#   or the unwinding mark. It is no parameter, which its caller wrote. Its
+#   retains, releases and unwinding tests then do nothing, so none is emitted.
+# - known: for each instruction, whether it is an op or un whose operands are
+#   each known to be of the kind it wants (xv_wanted_kind), so it is done on
+#   machine words with no test of their type words.
+# - plain_branch: for each instruction, whether it is a branch on a slot only
+#   ever holding unit, a bool or an int, true by its data word alone.
+make a function called xv_kind_analysis takes func returns result
+  require ir_well_formed(func, true)
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let nslots = ir_fn_nslots(func)
+  let nparams = ir_fn_nparams(func)
+  let assigned = xv_assigned_operands(func)
+  # kinds: what the writes other than clears give; a parameter any value.
+  # Starting from nothing, each round can only add bits, so this ends.
+  let kinds = vec_new()
+  let cleared = vec_new()
+  let written = vec_new()
+  let s = 0
+  while s < nslots do
+    if s < nparams then
+      vec_push(kinds, 16)
+    else
+      vec_push(kinds, 0)
+    end
+    vec_push(cleared, false)
+    vec_push(written, s < nparams)
+    let s = s + 1
+  end
+  let known = vec_new()
+  let i = 0
+  while i < n do
+    vec_push(known, false)
+    let ins = instrs[i]
+    let op = ins[0]
+    if op == "clear" then
+      vec_set(cleared, ins[1], true)
+      vec_set(written, ins[1], true)
+    elif xv_writes_slot(op) then
+      vec_set(written, ins[1], true)
+    end
+    let i = i + 1
+  end
+  let changed = true
+  while changed do
+    let changed = false
+    let i = 0
+    while i < n do
+      let ins = instrs[i]
+      let op = ins[0]
+      if (op == "op") or (op == "un") then
+        # an operand's kind so far, nothing yet counting as wanted: rounds
+        # only add bits, and a wanted kind joined with anything else is not
+        let want = xv_wanted_kind(ins)
+        let reads = xv_operands(ins)
+        let fits = vec_get(assigned, i)
+        let r = 0
+        while r < list_len(reads) do
+          let rk = vec_get(kinds, reads[r])
+          if word_and(rk, word_xor(want, 0 - 1)) != 0 then
+            let fits = false
+          end
+          let r = r + 1
+        end
+        vec_set(known, i, fits)
+      end
+      if (op != "clear") and xv_writes_slot(op) then
+        let d = ins[1]
+        let k = word_or(vec_get(kinds, d), xv_write_kind(ins, kinds, vec_get(known, i)))
+        if k != vec_get(kinds, d) then
+          vec_set(kinds, d, k)
+          let changed = true
+        end
+      end
+      let i = i + 1
     end
   end
   let inline = vec_new()
-  let k = 0
-  while k < nslots do
-    vec_push(inline, vec_get(written, k) and (not vec_get(bad, k)))
-    let k = k + 1
+  let plain = vec_new()
+  let s = 0
+  while s < nslots do
+    let full = vec_get(kinds, s)
+    if vec_get(cleared, s) then
+      let full = word_or(full, 1)
+    end
+    vec_push(inline, vec_get(written, s) and (word_and(full, 16) == 0))
+    vec_push(plain, vec_get(written, s) and (word_and(full, 24) == 0))
+    let s = s + 1
   end
-  ensure vec_len(inline) == nslots
-  return inline
+  let plain_branch = vec_new()
+  let i = 0
+  while i < n do
+    let ins = instrs[i]
+    vec_push(plain_branch, (ins[0] == "branch") and vec_get(plain, ins[1]))
+    let i = i + 1
+  end
+  ensure (vec_len(inline) == nslots) and (vec_len(known) == n) and (vec_len(plain_branch) == n)
+  return [inline, known, plain_branch]
 end
 
 # A retain or release of slot s, unless s only ever holds an inline value.
@@ -1415,7 +1994,10 @@ make a function called xv_fn_asm takes func, facts returns asm
     let p = p + 1
   end
   let data = sb_new()
-  let inline = xv_inline_slots(func)
+  let kinds = xv_kind_analysis(func)
+  let inline = kinds[0]
+  let known = kinds[1]
+  let plain_branch = kinds[2]
   let instrs = ir_fn_instrs(func)
   let i = 0
   while i < list_len(instrs) do
@@ -1437,10 +2019,20 @@ make a function called xv_fn_asm takes func, facts returns asm
       else
         xv_call(b, ins[2], ins[3], ins[1])
       end
+    elif (op == "op") and vec_get(known, i) then
+      xv_op_known(b, ins[2], ins[1], ins[3], ins[4], i, plus_events)
     elif op == "op" then
       xv_op(b, ins[2], ins[1], ins[3], ins[4], i, plus_events)
+    elif (op == "un") and vec_get(known, i) then
+      xv_un_known(b, ins[2], ins[1], ins[3], i)
     elif op == "un" then
       xv_un(b, ins[2], ins[1], ins[3], i)
+    elif (op == "branch") and vec_get(plain_branch, i) then
+      # unit, a bool or an int: true by its data word
+      xv_line(b, "mov rax, " + xv_d(ins[1]))
+      xv_line(b, "test rax, rax")
+      xv_line(b, "jz " + xv_label(name, ins[3]))
+      xv_line(b, "jmp " + xv_label(name, ins[2]))
     elif op == "prim" then
       xv_prim(b, ins[2], ins[1], ins[3], i, inline)
     elif (op == "extern") and (ins[2] == "LINUX") then

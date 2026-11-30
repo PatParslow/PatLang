@@ -814,8 +814,25 @@ requires. It is invisible to programs. The rules:
 5. A value in the data word with no heap block (`int`, `float`, `bool`,
    `unit`) has nothing to count. The type word says so; no test of the
    data word is needed. Where the compiler can see that a slot only ever
-   holds such a value (every write to it is a literal, a machine word or
-   another such slot), it does not test the type word either.
+   holds such a value (every write to it is a literal, a machine word,
+   another such slot, or one of the operations below), it does not test
+   the type word either.
+
+   The compiler knows an operand is an int where every write to its slot
+   gives an int and one such write comes after the slot was last cleared or moved out of
+   on every path to the operation (a `let` on one path only leaves the
+   slot unit on the other). A comparison, `band`, `bor`, `bxor`, `shl` or
+   `shr` of two such ints is the machine operation alone, with no test of a
+   type word and no call, and its result is a bool or an int, so a slot it
+   writes can be such a slot too. `+`, `-` and `*` of two such ints skip the
+   tests and still call the operator's function on an overflow, `%` on a
+   zero divisor and `/` when the quotient is not whole. A branch on a slot
+   only ever holding unit, a bool or an int reads its data word alone
+   (`x64.patlang`, `xv_kind_analysis`; `rt_known_ints`). In the
+   allocator's helpers this took about a fifth off each call:
+   `rt_alloc` with `rt_free` from about 565 to 453 cycles, `[1, 2]` made and
+   dropped from about 2,100 to 1,660, and a small rational add from about
+   11,700 to 9,200.
 
 There are no other rules. Each function's ownership behaviour follows
 from its PatLang source by these rules. It is recorded per function as a
