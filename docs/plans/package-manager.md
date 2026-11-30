@@ -163,12 +163,20 @@ trusts where a package came from.
 A PatLang program compiled by v2, with the long-running program conventions (`status` and `quit`
 signals, progress written to a file) since a fetch can be slow:
 
-- `pkg resolve <name> [<constraint>]`: print the plan without acting;
-- `pkg install <name> [<constraint>]`: resolve, fetch, verify, install;
-- `pkg verify <dir>`: run `verify_manifest`'s checks, and the trust checks once they exist;
-- `pkg list`: what is installed, with versions;
+- `pkg resolve <name> [<constraint>] --from SOURCE...`: print the plan without acting;
+- `pkg install <name> [<constraint>] --from SOURCE...`: resolve, fetch, verify, install;
+- `pkg verify <dir>`: the file checks and the trust checks;
+- `pkg list`: what is installed, with versions and how each stands against `trust.lock`;
 - the trust commands from `package-trust.md` (T3): `pkg genesis`, `pkg propose`, `pkg sign`,
   `pkg certify`.
+
+Built 2026-11-30 (`packages/tools/pkg.patlang`, usage in `packages/README.md`). `install` and
+`resolve` run the installer on a thread of their own while the main thread answers `status` and
+`quit`, announced for discovery. The installer calls a tick before each piece of work (each
+source fetched or read, each candidate examined, the resolution, each step of the plan, the
+commit); `pkg`'s tick records it for `status` and in `--progress FILE`, and says stop once `quit`
+has come, so an install stops before its next piece of work with `packages/` as it was. One
+fetch is one piece, so `quit` during a fetch takes effect when the fetch ends.
 
 ## Format packages
 
@@ -210,7 +218,7 @@ against a Python oracle in its features like the existing three.
 | P0 | layout, manifest, three packages, `verify_manifest` | done |
 | P1 | manifest reader as facts; version order facts; `dep_candidate` and the every-constraint check | built 2026-11-08: features over 38 hand-written manifests and generated universes resolve, and report conflicts with their requirers (127 checks) |
 | P2 | installation plans; fetch from a repository checkout; install side by side | `pkg install zip` installs deflate then zip into an empty directory, and a program including zip from there runs. Built 2026-11-23 as `package-trust.md` S5 (`packages/installer`), with signed packages from directories in place of a repository checkout: the scenarios install deflate then zip, and a program including the installed zip ran (by hand, through `pkg install`); the repository's own packages wait on their groups |
-| P3 | the `pkg` tool with signals and progress | `pkg resolve`, `install`, `verify` and `list` pass their features; a `status` query answers during a fetch |
+| P3 | the `pkg` tool with signals and progress | `pkg resolve`, `install`, `verify` and `list` pass their features; a `status` query answers during a fetch. Built 2026-11-30: `packages/tools/spec/pkg.feature` (5 scenarios, 22 checks) builds pkg and drives it, including a `status` query answered while it waits on an https server that says nothing; `packages/installer/spec/install.feature` adds resolving, listing, and an install stopped before each of its ten steps |
 | P4 | trust (`package-trust.md` T1 to T5) | `pkg install` refuses a tampered or withdrawn package. Built 2026-11-23 (`packages/installer/spec/install.feature`) |
 | P5 | format packages | each passes its features against its oracle |
 | P6 | other sources | an archive over HTTP installs the same bytes as the repository source |

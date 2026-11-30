@@ -12,17 +12,34 @@
 #                 URL of such an archive (phase S6): an archive is written
 #                 under packages/.sources/ in the project, every entry's
 #                 name first checked to stay there, and removed after
-#       opts      [first_use, update, crash] or [first_use, update, crash,
-#                 roots]: take an unpinned package's genesis hash as its
-#                 pin; allow trust.lock's versions to change; for tests, the
-#                 kind of step after whose first instance to stop as a crash
-#                 would ("" for none): stage, verify, install, commit, move,
-#                 store or lock; and the roots an https source's certificate
-#                 is checked against (DER certificates as lists of bytes; []
-#                 or none, the system's)
+#       opts      [first_use, update, crash], [first_use, update, crash,
+#                 roots] or [first_use, update, crash, roots, tick]: take an
+#                 unpinned package's genesis hash as its pin; allow
+#                 trust.lock's versions to change; for tests, the kind of
+#                 step after whose first instance to stop as a crash would
+#                 ("" for none): stage, verify, install, commit, move, store
+#                 or lock; the roots an https source's certificate is checked
+#                 against (DER certificates as lists of bytes; [] or none,
+#                 the system's); and a closure the installer calls with what
+#                 it is about to do before each piece of work (fetching or
+#                 reading each source, examining each candidate, resolving,
+#                 each step of the plan, the commit), false for none. When
+#                 the tick gives false the install stops there, before the
+#                 commit is written, and leaves packages/ as it was.
 #     gives ["ok", [[package, version, pin source, epoch], ...]] in the order
 #     installed, ["refused", [[package, version, stage, code, detail], ...]],
-#     or ["crashed", step]
+#     ["stopped", what the tick was told], or ["crashed", step]
+#   in_resolve(project, st, shipped, name, cons, sources, opts)
+#       the plan an install would carry out, changing nothing: no recovery,
+#       no staging, no pin taken. ["ok", [[package, version, pin source,
+#       epoch, "install" or "installed"], ...]], those to install in the
+#       order they would be, then those installed already; or refused or
+#       stopped as an install is
+#   in_list(project)
+#       the packages installed in project, by name: ["ok", [[package,
+#       version, state], ...]], the state "locked" when trust.lock names this
+#       version and manifest, "not in trust.lock", or how they differ; or
+#       ["refused", why] when trust.lock cannot be read
 #   in_recover(project, st)
 #       finishes an install whose commit was written, or clears one that
 #       stopped before it: ["clean"], ["finished"], ["cleared"], or
@@ -351,6 +368,28 @@ make a function called in_refused takes name, version, stage, code, detail retur
   return ["refused", [[name, version, stage, code, detail]]]
 end
 
+# Whether to go on to what: the tick's answer, or true when there is none.
+make a function called in_go takes tick, what returns go
+  if tick == false then
+    return true
+  end
+  return tick(what) == true
+end
+
+# opts as [first_use, update, crash, roots, tick], whichever form was given
+make a function called in_opts takes opts returns full
+  require (list_len(opts) >= 3) and (list_len(opts) <= 5)
+  let roots = []
+  let tick = false
+  if list_len(opts) >= 4 then
+    let roots = opts[3]
+  end
+  if list_len(opts) == 5 then
+    let tick = opts[4]
+  end
+  return [opts[0], opts[1], opts[2], roots, tick]
+end
+
 # ---- archives and https sources (S6) ----
 
 # Whether an archive entry's name stays under the directory it is written
@@ -450,13 +489,26 @@ make a function called in_sources_dir takes project returns dir
 end
 
 # The sources as directories: an archive written out, an https URL fetched
-# and written out. ["ok", dirs] or ["refused", source, why].
-make a function called in_materialize takes project, sources, roots returns r
+# and written out. ["ok", dirs], ["refused", source, why], or ["stopped",
+# what] when the tick says stop before a fetch or an archive.
+make a function called in_materialize takes project, sources, roots, tick returns r
   let out = []
   let k = 0
   while k < list_len(sources) do
     let src = sources[k]
     let dest = in_sources_dir(project) + "/" + k
+    let what = ""
+    if substr(src, 0, 8) == "https://" then
+      let what = "fetching " + src
+    elif (substr(src, 0, 7) != "http://") and in_ends_with(src, ".zip") then
+      let what = "reading the archive " + src
+    end
+    if what != "" then
+      let what = what + " (source " + (k + 1) + " of " + list_len(sources) + ")"
+      if not in_go(tick, what) then
+        return ["stopped", what]
+      end
+    end
     if substr(src, 0, 8) == "https://" then
       let got = tls_https_get(src, roots, 268435456)
       if got[0] != "ok" then
@@ -489,39 +541,173 @@ make a function called in_materialize takes project, sources, roots returns r
   return ["ok", out]
 end
 
-make a function called in_install takes project, st, shipped, name, cons, sources, opts returns r
-  require (type_of(sources) == "list") and ((list_len(opts) == 3) or (list_len(opts) == 4))
-  let roots = []
-  if list_len(opts) == 4 then
-    let roots = opts[3]
-  end
+# The sources written out as directories for work (the project's directories
+# and the store, with the sources): its result, the written-out sources
+# removed again either way. A source that cannot be read is a refusal.
+make a function called in_with_sources takes project, st, shipped, name, cons, sources, opts, work returns r
+  require type_of(sources) == "list"
+  let o = in_opts(opts)
   let sdir = in_sources_dir(project)
   if file_exists(sdir) then
     in_rm_tree(sdir)
   end
-  let m = in_materialize(project, sources, roots)
-  if m[0] != "ok" then
-    if file_exists(sdir) then
-      in_rm_tree(sdir)
-    end
-    return in_refused(name, "", "source", "source", m[1] + ": " + m[2])
+  let m = in_materialize(project, sources, o[3], o[4])
+  let r = m
+  if m[0] == "refused" then
+    let r = in_refused(name, "", "source", "source", m[1] + ": " + m[2])
+  elif m[0] == "ok" then
+    let r = work(project, st, shipped, name, cons, m[1], o)
   end
-  let r = in_install_dirs(project, st, shipped, name, cons, m[1], [opts[0], opts[1], opts[2]])
   if file_exists(sdir) then
     in_rm_tree(sdir)
   end
   return r
 end
 
+make a function called in_install takes project, st, shipped, name, cons, sources, opts returns r
+  let work = |project, st, shipped, name, cons, dirs, o| do
+    return in_install_dirs(project, st, shipped, name, cons, dirs, o)
+  end
+  return in_with_sources(project, st, shipped, name, cons, sources, opts, work)
+end
+
+make a function called in_resolve takes project, st, shipped, name, cons, sources, opts returns r
+  let work = |project, st, shipped, name, cons, dirs, o| do
+    return in_resolve_dirs(project, st, shipped, name, cons, dirs, o)
+  end
+  return in_with_sources(project, st, shipped, name, cons, sources, opts, work)
+end
+
+# The plan for package directories, reported: see in_resolve.
+make a function called in_resolve_dirs takes project, st, shipped, name, cons, dirs, opts returns r
+  let p = in_plan_dirs(project, st, shipped, name, cons, dirs, in_opts(opts))
+  if p[0] != "ok" then
+    return p
+  end
+  let chosen = p[1]
+  let steps = p[2]
+  let out = []
+  let k = 0
+  while k < list_len(steps) do
+    let words = tr_manifest_words(step_name(steps[k]))
+    if words[0] == "install" then
+      let c = in_find(chosen, words[1])
+      let out = list_push(out, [c[1], c[2], c[4], c[5], "install"])
+    end
+    let k = k + 1
+  end
+  let k = 0
+  while k < list_len(chosen) do
+    let c = chosen[k]
+    if in_installed_hash(project, c[1]) == c[6] then
+      let out = list_push(out, [c[1], c[2], c[4], c[5], "installed"])
+    end
+    let k = k + 1
+  end
+  return ["ok", out]
+end
+
 make a function called in_install_dirs takes project, st, shipped, name, cons, sources, opts returns r
-  require (type_of(sources) == "list") and (list_len(opts) == 3)
-  let first_use = opts[0]
-  let update = opts[1]
-  let crash = opts[2]
+  require type_of(sources) == "list"
+  let o = in_opts(opts)
+  let crash = o[2]
+  let tick = o[4]
   let rec = in_recover(project, st)
   if rec[0] == "refused" then
     return in_refused(name, "", "recover", "recover", rec[1])
   end
+  let p = in_plan_dirs(project, st, shipped, name, cons, sources, o)
+  if p[0] != "ok" then
+    return p
+  end
+  let chosen = p[1]
+  let steps = p[2]
+  let verify = trust_ed25519_verifier()
+  if list_len(steps) == 0 then
+    return ["ok", []]
+  end
+  # staging and verifying, in the plan's order
+  let sdir = in_staging(project)
+  make_directory(project + "/packages")
+  make_directory(sdir)
+  let order = []
+  let k = 0
+  while k < list_len(steps) do
+    let label = step_name(steps[k])
+    let words = tr_manifest_words(label)
+    let c = in_find(chosen, words[1])
+    let staged = sdir + "/" + c[1] + "-" + c[2]
+    let what = words[0] + " " + c[1] + " " + c[2]
+    if not in_go(tick, what) then
+      in_rm_tree(sdir)
+      return ["stopped", what]
+    end
+    if words[0] == "stage" then
+      in_rm_tree(staged)
+      if not in_copy_package(c[0], staged, c[8]) then
+        in_rm_tree(sdir)
+        return in_refused(c[1], c[2], "stage", "copy", "the package could not be copied to " + staged)
+      end
+    elif words[0] == "verify" then
+      let v = trust_verify_pinned(st, c[7], staged, verify)
+      if (v[0] == "ok") and (sha256_file_hex(staged + "/manifest.pkg") != c[6]) then
+        let v = trust_err("manifest-changed", "stage", "the staged manifest is not the one examined")
+      end
+      if v[0] != "ok" then
+        in_rm_tree(sdir)
+        return in_refused(c[1], c[2], v[2], v[1], v[3])
+      end
+    else
+      let order = list_push(order, c)
+    end
+    if crash == words[0] then
+      return ["crashed", crash]
+    end
+    let k = k + 1
+  end
+  # 5. the commit
+  let entries = []
+  let report = []
+  let names = []
+  let k = 0
+  while k < list_len(order) do
+    let c = order[k]
+    let entries = list_push(entries, [c[1], c[2], c[3], c[6], c[5], c[4]])
+    let report = list_push(report, [c[1], c[2], c[4], c[5]])
+    let names = list_push(names, c[1] + " " + c[2])
+    let k = k + 1
+  end
+  let what = "committing " + str_join(names, ", ")
+  if not in_go(tick, what) then
+    in_rm_tree(sdir)
+    return ["stopped", what]
+  end
+  if not trs_replace(sdir + "/commit", in_commit_text(entries)) then
+    in_rm_tree(sdir)
+    return in_refused(name, "", "commit", "write", "the commit could not be written in " + sdir)
+  end
+  if crash == "commit" then
+    return ["crashed", "commit"]
+  end
+  let f = in_finish(project, st, entries, crash)
+  if f[0] != "ok" then
+    if f[0] == "crashed" then
+      return f
+    end
+    return in_refused(name, "", "commit", "finish", f[1])
+  end
+  return ["ok", report]
+end
+
+# Steps 1 to 4 for package directories, changing nothing: ["ok", chosen,
+# steps], each chosen a candidate as in_examine gives it and steps the GOAP
+# plan (empty when everything chosen is installed); refused; or ["stopped",
+# what].
+make a function called in_plan_dirs takes project, st, shipped, name, cons, sources, o returns r
+  require list_len(o) == 5
+  let first_use = o[0]
+  let update = o[1]
+  let tick = o[4]
   let req = rs_request(name, cons)
   if req[0] == "error" then
     return in_refused(name, "", "request", "malformed", req[1])
@@ -534,6 +720,10 @@ make a function called in_install_dirs takes project, st, shipped, name, cons, s
   let seen = []
   let k = 0
   while k < list_len(dirs) do
+    let what = "examining " + dirs[k] + " (" + (k + 1) + " of " + list_len(dirs) + ")"
+    if not in_go(tick, what) then
+      return ["stopped", what]
+    end
     let e = in_examine(st, shipped, dirs[k], first_use, verify)
     if e[0] == "ok" then
       let key = e[1][1] + " " + e[1][2]
@@ -552,6 +742,10 @@ make a function called in_install_dirs takes project, st, shipped, name, cons, s
   while k < list_len(cands) do
     let paths = list_push(paths, cands[k][0])
     let k = k + 1
+  end
+  let what = "resolving " + name + " among " + list_len(cands) + " candidates"
+  if not in_go(tick, what) then
+    return ["stopped", what]
   end
   let u = rs_universe_read(paths)
   if u[0] != "ok" then
@@ -634,65 +828,71 @@ make a function called in_install_dirs takes project, st, shipped, name, cons, s
       end
       let k = k + 1
     end
-    return ["ok", []]
   end
-  # staging and verifying, in the plan's order
-  let sdir = in_staging(project)
-  make_directory(project + "/packages")
-  make_directory(sdir)
-  let order = []
-  let k = 0
-  while k < list_len(steps) do
-    let label = step_name(steps[k])
-    let words = tr_manifest_words(label)
-    let c = in_find(chosen, words[1])
-    let staged = sdir + "/" + c[1] + "-" + c[2]
-    if words[0] == "stage" then
-      in_rm_tree(staged)
-      if not in_copy_package(c[0], staged, c[8]) then
-        in_rm_tree(sdir)
-        return in_refused(c[1], c[2], "stage", "copy", "the package could not be copied to " + staged)
-      end
-    elif words[0] == "verify" then
-      let v = trust_verify_pinned(st, c[7], staged, verify)
-      if (v[0] == "ok") and (sha256_file_hex(staged + "/manifest.pkg") != c[6]) then
-        let v = trust_err("manifest-changed", "stage", "the staged manifest is not the one examined")
-      end
-      if v[0] != "ok" then
-        in_rm_tree(sdir)
-        return in_refused(c[1], c[2], v[2], v[1], v[3])
-      end
-    else
-      let order = list_push(order, c)
+  return ["ok", chosen, steps]
+end
+
+# ---- listing ----
+
+make a function called in_list takes project returns r
+  let lockpath = project + "/trust.lock"
+  let lock = []
+  let locking = file_exists(lockpath)
+  if locking then
+    let lr = trust_lock_read(bytes_to_list(read_file_raw(lockpath)))
+    if lr[0] != "ok" then
+      return ["refused", "trust.lock: " + lr[1]]
     end
-    if crash == words[0] then
-      return ["crashed", crash]
+    let lock = lr[1]
+  end
+  let out = []
+  let dir = project + "/packages"
+  let names = []
+  if file_exists(dir) then
+    let names = list_dir(dir)
+  end
+  let k = 0
+  while k < list_len(names) do
+    let n = names[k]
+    if in_ends_with(n, "/") and (substr(n, 0, 1) != ".") then
+      let sub = substr(n, 0, str_len(n) - 1)
+      let mf = trust_read_file(dir + "/" + sub + "/manifest.pkg", trust_max_manifest_bytes(), "manifest")
+      let row = [sub, "", ""]
+      if mf[0] != "ok" then
+        let row = [sub, "", "no manifest that reads: " + mf[3]]
+      else
+        let mr = trust_manifest_names(mf[1])
+        if mr[0] != "ok" then
+          let row = [sub, "", "no manifest that reads: " + mr[3]]
+        else
+          let pkg = mr[1][0]
+          let version = mr[1][1]
+          let state = "not in trust.lock"
+          let j = 0
+          while j < list_len(lock) do
+            if lock[j][0] == pkg then
+              let lc = trust_lock_check(lock, pkg, version, lock[j][2], sha256_hex(mf[1]))
+              let state = "locked"
+              if lc[0] != "ok" then
+                let state = lc[1]
+              end
+            end
+            let j = j + 1
+          end
+          let row = [pkg, version, state]
+        end
+      end
+      # in order of name, whatever order the directory gave
+      let out = list_push(out, row)
+      let j = list_len(out) - 1
+      while (j > 0) and (out[j][0] < out[j - 1][0]) do
+        let t = out[j]
+        let out = list_set(out, j, out[j - 1])
+        let out = list_set(out, j - 1, t)
+        let j = j - 1
+      end
     end
     let k = k + 1
   end
-  # 5. the commit
-  let entries = []
-  let report = []
-  let k = 0
-  while k < list_len(order) do
-    let c = order[k]
-    let entries = list_push(entries, [c[1], c[2], c[3], c[6], c[5], c[4]])
-    let report = list_push(report, [c[1], c[2], c[4], c[5]])
-    let k = k + 1
-  end
-  if not trs_replace(sdir + "/commit", in_commit_text(entries)) then
-    in_rm_tree(sdir)
-    return in_refused(name, "", "commit", "write", "the commit could not be written in " + sdir)
-  end
-  if crash == "commit" then
-    return ["crashed", "commit"]
-  end
-  let f = in_finish(project, st, entries, crash)
-  if f[0] != "ok" then
-    if f[0] == "crashed" then
-      return f
-    end
-    return in_refused(name, "", "commit", "finish", f[1])
-  end
-  return ["ok", report]
+  return ["ok", out]
 end

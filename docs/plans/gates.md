@@ -236,8 +236,9 @@ finished.
 
 - **The packages' specs are suites,** `pkg_deflate`, `pkg_zip`, `pkg_sha256`,
   `pkg_resolve` and `pkg_trust` (and since then `pkg_sha512`, `pkg_curve25519`,
-  `pkg_tls`, `pkg_port_marshal`, `pkg_file_marshal`, `pkg_text_structure` and
-  `pkg_installer`): each package's `spec/run_spec.patlang` on the
+  `pkg_tls`, `pkg_port_marshal`, `pkg_file_marshal`, `pkg_text_structure`,
+  `pkg_installer`, and `pkg_tools`, which builds the `pkg` tool and drives it):
+  each package's `spec/run_spec.patlang` on the
   interpreter, which lists its feature files with `--list` (`run_suite`) and
   exits 1 on a failure. They read `packages/` and `self_hosting/lib`, and call
   Python's oracle (`spec/oracle.py`) as their steps say. Until now they ran only

@@ -26,6 +26,7 @@
 #                                   has seen; writes nothing
 #   install NAME [CONSTRAINT] --from SOURCE [--from SOURCE ...]
 #           [--project DIR] [--pins FILE] [--pin-first-use] [--update]
+#           [--name NAME] [--progress FILE]
 #                                   install NAME and what it needs into
 #                                   DIR/packages (default: the current
 #                                   directory), from package directories,
@@ -33,18 +34,46 @@
 #                                   such archives (trusting the system's
 #                                   roots); CONSTRAINT as resolve reads it,
 #                                   one argument (">= 0.2.0, < 0.3.0")
+#   resolve NAME [CONSTRAINT] --from SOURCE ... (as install)
+#                                   print what install would do, a line a
+#                                   package, changing nothing
+#   list [--project DIR]            the packages installed in DIR/packages,
+#                                   each with how it stands against
+#                                   trust.lock
+#
+# Watching it. While install or resolve works it answers signals, announced
+# as NAME (pkg), so another program finds it with signal_discover_one:
+#   status  what it is doing: the source it fetches or reads, the package it
+#           examines, the resolution, the step of its plan, the commit
+#   quit    stop before the next of those, leaving packages/ as it was; the
+#           reply is "stopping"
+# The work runs on a thread of its own, so a slow fetch does not keep a
+# status query waiting. With --progress FILE each of those is also appended
+# to FILE, a line each, as it starts.
 #
 # Keys live in DIR/keys/ and pins in DIR/pins/ (default: the trust store's
-# directory, the user's own). Every refusal is printed with its reason and exits 1; a usage error
-# exits 2. The work is in the trust package (packages/trust/publish.patlang).
+# directory, the user's own). Every refusal is printed with its reason and
+# exits 1; a usage error exits 2; an install or resolve stopped by quit
+# exits 3. The work is in the trust package (packages/trust/publish.patlang)
+# and the installer (packages/installer).
 include "../installer/installer.patlang"
+include "../../self_hosting/lib/signal_discovery.patlang"
 
 # an https source may be any host (spec 1.8)
 tcp_allow_remote()
 
 make a function called pk_usage returns code
-  print("usage: pkg [--profile DIR] keygen NAME | public NAME | genesis PKGDIR NAME... | propose PKGDIR | sign PKGDIR VERSION NAME | certify PKGDIR VERSION | withdraw PKGDIR VERSION REASON NAME... | pin NAME HASH | verify [--pins FILE] PKGDIR... | install NAME [CONSTRAINT] --from SOURCE... [--project DIR] [--pins FILE] [--pin-first-use] [--update]")
+  print("usage: pkg [--profile DIR] keygen NAME | public NAME | genesis PKGDIR NAME... | propose PKGDIR | sign PKGDIR VERSION NAME | certify PKGDIR VERSION | withdraw PKGDIR VERSION REASON NAME... | pin NAME HASH | verify [--pins FILE] PKGDIR... | install NAME [CONSTRAINT] --from SOURCE... [--project DIR] [--pins FILE] [--pin-first-use] [--update] [--name NAME] [--progress FILE] | resolve (as install) | list [--project DIR]")
   return 2
+end
+
+# the VFS files the work's thread and the signal handlers share
+make a function called pk_doing_key returns key
+  return "/pkg/doing"
+end
+
+make a function called pk_quit_key returns key
+  return "/pkg/quit"
 end
 
 # shipped pins from a file: ["ok", pins] or ["refused", why]
@@ -59,19 +88,23 @@ make a function called pk_pins takes path returns got
   return sp
 end
 
-# pkg install: each package installed, or each reason it was refused
-make a function called pk_install takes dir, words returns code
+# An install's or a resolve's words: ["ok", [project, shipped, name, cons,
+# sources, first_use, update, announce as, progress file]], ["usage"], or
+# ["refused", why].
+make a function called pk_request takes words returns got
   let project = "."
   let shipped = []
   let sources = []
   let first_use = false
   let update = false
   let names = []
+  let announce = "pkg"
+  let progress = ""
   let k = 1
   while k < list_len(words) do
     let w = words[k]
-    if ((w == "--from") or (w == "--project") or (w == "--pins")) and (k + 1 >= list_len(words)) then
-      return pk_usage()
+    if ((w == "--from") or (w == "--project") or (w == "--pins") or (w == "--name") or (w == "--progress")) and (k + 1 >= list_len(words)) then
+      return ["usage"]
     end
     if w == "--from" then
       let sources = list_push(sources, words[k + 1])
@@ -82,10 +115,15 @@ make a function called pk_install takes dir, words returns code
     elif w == "--pins" then
       let sp = pk_pins(words[k + 1])
       if sp[0] != "ok" then
-        print("refused: " + sp[1])
-        return 1
+        return sp
       end
       let shipped = sp[1]
+      let k = k + 1
+    elif w == "--name" then
+      let announce = words[k + 1]
+      let k = k + 1
+    elif w == "--progress" then
+      let progress = words[k + 1]
       let k = k + 1
     elif w == "--pin-first-use" then
       let first_use = true
@@ -97,13 +135,74 @@ make a function called pk_install takes dir, words returns code
     let k = k + 1
   end
   if (list_len(names) < 1) or (list_len(names) > 2) or (list_len(sources) == 0) then
-    return pk_usage()
+    return ["usage"]
   end
   let cons = "any"
   if list_len(names) == 2 then
     let cons = names[1]
   end
-  let r = in_install(project, trust_store_open(dir), shipped, names[0], cons, sources, [first_use, update, ""])
+  return ["ok", [project, shipped, names[0], cons, sources, first_use, update, announce, progress]]
+end
+
+# work(tick) run on a thread of its own, answering status and quit until it
+# ends, announced as name: what it gives. tick is the installer's: it
+# records what the work is about to do, for status and in the progress
+# file, and says stop once quit has come.
+make a function called pk_watched takes work, name, progress returns r
+  vfs_write(pk_doing_key(), "starting")
+  vfs_delete(pk_quit_key())
+  let port = signal_claim(0)
+  signal_allow(["status", "quit"])
+  signal_announce(name, port, [["status", "what pkg is doing: the source it fetches, the package it examines, the step of its plan"], ["quit", "stop before the next piece of work, leaving packages/ as it was"]])
+  let tick = |what| do
+    vfs_write(pk_doing_key(), what)
+    if progress != "" then
+      append_file(progress, what + chr(10))
+    end
+    return not vfs_exists(pk_quit_key())
+  end
+  let t = thread_spawn(work, tick)
+  while not thread_poll(t) do
+    signal_poll(port, 20)
+  end
+  signal_release(port)
+  return thread_result(t)
+end
+
+# a refusal's reasons, a line each: exits 1
+make a function called pk_refused takes reasons returns code
+  let j = 0
+  while j < list_len(reasons) do
+    let e = reasons[j]
+    print("refused " + e[0] + " " + e[1] + ": " + e[2] + ": " + e[3] + ": " + e[4])
+    let j = j + 1
+  end
+  return 1
+end
+
+make a function called pk_stopped takes what returns code
+  print("stopped before " + what + "; packages/ is as it was")
+  return 3
+end
+
+# pkg install: each package installed, or each reason it was refused
+make a function called pk_install takes dir, words returns code
+  let q = pk_request(words)
+  if q[0] == "usage" then
+    return pk_usage()
+  elif q[0] != "ok" then
+    print("refused: " + q[1])
+    return 1
+  end
+  let a = q[1]
+  let st = trust_store_open(dir)
+  let work = |tick| do
+    return in_install(a[0], st, a[1], a[2], a[3], a[4], [a[5], a[6], "", [], tick])
+  end
+  let r = pk_watched(work, a[7], a[8])
+  if r[0] == "stopped" then
+    return pk_stopped(r[1])
+  end
   if r[0] == "ok" then
     if list_len(r[1]) == 0 then
       print("installed already: nothing to do")
@@ -120,13 +219,67 @@ make a function called pk_install takes dir, words returns code
     end
     return 0
   end
+  return pk_refused(r[1])
+end
+
+# pkg resolve: a line a package, those to install in order, then those
+# installed already
+make a function called pk_resolve takes dir, words returns code
+  let q = pk_request(words)
+  if q[0] == "usage" then
+    return pk_usage()
+  elif q[0] != "ok" then
+    print("refused: " + q[1])
+    return 1
+  end
+  let a = q[1]
+  let st = trust_store_open(dir)
+  let work = |tick| do
+    return in_resolve(a[0], st, a[1], a[2], a[3], a[4], [a[5], a[6], "", [], tick])
+  end
+  let r = pk_watched(work, a[7], a[8])
+  if r[0] == "stopped" then
+    return pk_stopped(r[1])
+  end
+  if r[0] != "ok" then
+    return pk_refused(r[1])
+  end
   let j = 0
   while j < list_len(r[1]) do
     let e = r[1][j]
-    print("refused " + e[0] + " " + e[1] + ": " + e[2] + ": " + e[3] + ": " + e[4])
+    if e[4] == "install" then
+      print("install " + e[0] + " " + e[1] + " epoch " + e[3] + " pin " + e[2])
+    else
+      print("installed already " + e[0] + " " + e[1])
+    end
     let j = j + 1
   end
-  return 1
+  return 0
+end
+
+# pkg list: a line a package installed
+make a function called pk_list takes words returns code
+  let project = "."
+  if (list_len(words) == 3) and (words[1] == "--project") then
+    let project = words[2]
+  elif list_len(words) != 1 then
+    return pk_usage()
+  end
+  let r = in_list(project)
+  if r[0] != "ok" then
+    print("refused: " + r[1])
+    return 1
+  end
+  if list_len(r[1]) == 0 then
+    print("nothing installed")
+  end
+  let j = 0
+  while j < list_len(r[1]) do
+    let e = r[1][j]
+    print(e[0] + " " + e[1] + " " + e[2])
+    let j = j + 1
+  end
+  return 0
 end
 
 # pkg verify: each directory's verdict on a line; 1 when any is refused
@@ -234,8 +387,21 @@ make a function called pk_main takes args returns code
     return pk_verify(dir, words)
   elif (cmd == "install") and (n >= 4) then
     return pk_install(dir, words)
+  elif (cmd == "resolve") and (n >= 4) then
+    return pk_resolve(dir, words)
+  elif cmd == "list" then
+    return pk_list(words)
   end
   return pk_usage()
+end
+
+when status do
+  signal_reply(vfs_read(pk_doing_key()))
+end
+
+when quit do
+  vfs_write(pk_quit_key(), "1")
+  signal_reply("stopping")
 end
 
 let code = pk_main(argv())

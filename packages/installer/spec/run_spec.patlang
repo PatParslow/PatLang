@@ -209,6 +209,117 @@ make a function called st_ip_crashes takes ctx returns ok
   return all
 end
 
+# ---- resolving, listing and stopping (P3) ----
+
+make a function called st_ip_resolve takes ctx returns ok
+  let r = in_resolve(ctx_get(ctx, "project"), ctx_get(ctx, "store"), [], "zip", "any", [ctx_get(ctx, "src")], [false, false, ""])
+  ctx_set(ctx, "plan", r)
+  return expect(ctx, "the resolution: " + r, r[0], "ok")
+end
+
+make a function called st_ip_plan_both takes ctx returns ok
+  return expect(ctx, "the plan", ctx_get(ctx, "plan"), ["ok", [["deflate", "0.2.0", "given", 0, "install"], ["zip", "0.2.0", "given", 0, "install"]]])
+end
+
+make a function called st_ip_plan_nothing takes ctx returns ok
+  return expect(ctx, "the plan", ctx_get(ctx, "plan"), ["ok", [["deflate", "0.2.0", "given", 0, "installed"], ["zip", "0.2.0", "given", 0, "installed"]]])
+end
+
+make a function called st_ip_no_lock takes ctx returns ok
+  return expect(ctx, "no trust.lock", file_exists(ctx_get(ctx, "project") + "/trust.lock"), false)
+end
+
+make a function called st_ip_list_locked takes ctx returns ok
+  return expect(ctx, "the list", in_list(ctx_get(ctx, "project")), ["ok", [["deflate", "0.2.0", "locked"], ["zip", "0.2.0", "locked"]]])
+end
+
+make a function called st_ip_change_installed takes ctx returns ok
+  append_file(ctx_get(ctx, "project") + "/packages/deflate/manifest.pkg", "# changed where it is installed" + chr(10))
+  return true
+end
+
+make a function called st_ip_list_differs takes ctx returns ok
+  let r = in_list(ctx_get(ctx, "project"))
+  let got = [r[0], false, false]
+  if (r[0] == "ok") and (list_len(r[1]) == 2) then
+    let d = r[1][0]
+    let got = [r[0], (d[0] == "deflate") and (d[1] == "0.2.0") and str_starts_with(d[2], "deflate 0.2.0 is locked to the manifest "), r[1][1] == ["zip", "0.2.0", "locked"]]
+  end
+  return expect(ctx, "the list: " + r, got, ["ok", true, true])
+end
+
+make a function called st_ip_list_empty takes ctx returns ok
+  return expect(ctx, "the list", in_list(ctx_get(ctx, "project")), ["ok", []])
+end
+
+# An install whose tick records what it is told in the VFS under key, and
+# says stop at the stop'th (none when 0): its result.
+make a function called ip_ticked takes ctx, project, key, stop returns r
+  vfs_write(key, "")
+  let tick = |what| do
+    vfs_append(key, what + chr(10))
+    return list_len(split_lines(vfs_read(key))) != stop
+  end
+  return in_install(project, ctx_get(ctx, "store"), [], "zip", "any", [ctx_get(ctx, "src")], [false, false, "", [], tick])
+end
+
+# a few strings in order (insertion, for the handful a test compares)
+make a function called ip_sorted takes xs returns out
+  let out = []
+  let k = 0
+  while k < list_len(xs) do
+    let out = list_push(out, xs[k])
+    let j = list_len(out) - 1
+    while (j > 0) and (out[j] < out[j - 1]) do
+      let t = out[j]
+      let out = list_set(out, j, out[j - 1])
+      let out = list_set(out, j - 1, t)
+      let j = j - 1
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+make a function called st_ip_ticks takes ctx returns ok
+  let src = ctx_get(ctx, "src")
+  let project = ctx_get(ctx, "base") + "/ticked"
+  make_directory(project)
+  let r = ip_ticked(ctx, project, "/ip/ticks", 0)
+  let ticks = split_lines(vfs_read("/ip/ticks"))
+  ctx_set(ctx, "ticks", ticks)
+  let steps = []
+  let k = 3
+  while k < list_len(ticks) - 1 do
+    let steps = list_push(steps, ticks[k])
+    let k = k + 1
+  end
+  let a = expect(ctx, "installed: " + r, r[0], "ok")
+  let b = expect(ctx, "the candidates, then the resolution", ip_sorted([ticks[0], ticks[1]]) + [ticks[2]], ["examining " + src + "/deflate (1 of 2)", "examining " + src + "/zip (2 of 2)", "resolving zip among 2 candidates"])
+  let c = expect(ctx, "each step of the plan", ip_sorted(steps), ["install deflate 0.2.0", "install zip 0.2.0", "stage deflate 0.2.0", "stage zip 0.2.0", "verify deflate 0.2.0", "verify zip 0.2.0"])
+  let d = expect(ctx, "then the commit", ticks[list_len(ticks) - 1], "committing deflate 0.2.0, zip 0.2.0")
+  return a and b and c and d
+end
+
+make a function called st_ip_tick_stops takes ctx returns ok
+  let ticks = ctx_get(ctx, "ticks")
+  let all = list_len(ticks) == 10
+  let k = 0
+  while k < list_len(ticks) do
+    let project = ctx_get(ctx, "base") + "/stop_" + k
+    make_directory(project)
+    let r = ip_ticked(ctx, project, "/ip/stop", k + 1)
+    let held = []
+    if file_exists(project + "/packages") then
+      let held = list_dir(project + "/packages")
+    end
+    let ok = expect(ctx, "stopped at " + ticks[k], [r, held, file_exists(project + "/trust.lock")], [["stopped", ticks[k]], [], false])
+    let all = all and ok
+    let k = k + 1
+  end
+  return all
+end
+
 make a function called st_ip_new_deflate takes ctx returns ok
   let src = ctx_get(ctx, "src")
   let from = src + "/deflate"
@@ -360,6 +471,16 @@ step(ctx, "zip is unpinned in the store", "st_ip_unpin")
 step(ctx, "installing zip is refused, saying zip is not pinned", "st_ip_refused_unpinned")
 step(ctx, "the store holds zip's genesis hash, its source first-use", "st_ip_first_use_pin")
 step(ctx, "an install of zip stopped after each of its steps leaves packages/ as it was before the commit is written, and whole after the next run from then on", "st_ip_crashes")
+step(ctx, "zip is resolved from the sources", "st_ip_resolve")
+step(ctx, "the plan installs deflate 0.2.0 and then zip 0.2.0, each pinned given", "st_ip_plan_both")
+step(ctx, "the plan installs nothing, deflate 0.2.0 and zip 0.2.0 being installed already", "st_ip_plan_nothing")
+step(ctx, "the project has no trust.lock", "st_ip_no_lock")
+step(ctx, "the list gives deflate 0.2.0 and zip 0.2.0, each locked", "st_ip_list_locked")
+step(ctx, "deflate's installed manifest is changed", "st_ip_change_installed")
+step(ctx, "the list gives deflate 0.2.0 as differing from trust.lock in its manifest, and zip 0.2.0 locked", "st_ip_list_differs")
+step(ctx, "the list of the project is empty", "st_ip_list_empty")
+step(ctx, "an install of zip reports, before each, the candidates it examines, the resolution, each step of its plan and the commit", "st_ip_ticks")
+step(ctx, "told to stop at each of those, it stops there, leaving packages/ holding nothing and no staging directory", "st_ip_tick_stops")
 step(ctx, "the sources gain deflate 0.2.1, released by deflate's group", "st_ip_new_deflate")
 step(ctx, "installing zip again is refused, saying deflate is locked at 0.2.0", "st_ip_refused_locked")
 step(ctx, "installing zip again with updating allowed installs deflate 0.2.1, and the lock names it", "st_ip_update")

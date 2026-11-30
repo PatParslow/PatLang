@@ -47,7 +47,7 @@ Current packages:
 | resolve | 0.2.0   | manifest reader, version constraints, and dependency resolution through `rule_add_to`/`solve_in`, each resolution in a rule store of its own (`docs/plans/package-manager.md`, P1) |
 | file_marshal | 0.1.1 | one owner for the files under a root, reached through port_marshal as `files`: edits to text and flat binaries given by their context, writes if a version, appends, a durable history with undo and revert, and the shift each edit makes so positions can be carried past it; a lazy finder (a fibre yielding each match) and, in the service, `find` with a cursor carried past edits (`docs/plans/file-marshal.md`, steps 1 to 3 of 4); depends on port_marshal |
 | text_structure | 0.1.1 | the structure of a text (sections, paragraphs, sentences), for edits by address through file_marshal; so far Unicode's sentence boundaries (UAX #29, Unicode 18.0), passing all of Unicode's conformance test, from the Unicode data kept in `data/` under the Unicode licence (`docs/plans/text-structure.md`); depends on file_marshal |
-| installer | 0.2.0 | `pkg install` from package directories, zip archives of them, or https URLs of such archives: candidates verified against the trust store's pins, resolution, a GOAP plan that stages, verifies and installs each package after its dependencies, a commit written down first and finished after a crash, the store's epochs and `trust.lock`; depends on trust, resolve, zip and tls (`docs/plans/package-trust.md`, S5 and S6) |
+| installer | 0.3.0 | `pkg install` from package directories, zip archives of them, or https URLs of such archives: candidates verified against the trust store's pins, resolution, a GOAP plan that stages, verifies and installs each package after its dependencies, a commit written down first and finished after a crash, the store's epochs and `trust.lock`; `pkg resolve` (the plan, changing nothing) and `pkg list`; a tick before each piece of work, which `pkg` uses to answer `status` and stop on `quit`; depends on trust, resolve, zip and tls (`docs/plans/package-trust.md`, S5 and S6; `docs/plans/package-manager.md`, P3) |
 | port_marshal | 0.1.1 | one well-known port (9400) for local services: a service on any free port registers a name, and a client asks for the name and is piped through (`docs/plans/port-marshal.md`) |
 | trust   | 0.1.0   | trust records (view, genesis, transition, release, withdrawal) and every check of a release against its group's log, with the signature check passed in, and that check in PatLang (`trust_ed25519_verifier`, Ed25519 from curve25519), and the trust store (pins, epochs, shipped pins) and `trust.lock`; depends on sha256 and curve25519 (`docs/plans/package-trust.md`, T1, S1, S2, S3's publishing and S4's verifying against the store) |
 
@@ -184,6 +184,18 @@ store has seen. Keys and pins are kept in the user's own directory
 (`--profile DIR` for another). `pkg install` runs the same checks on every
 package it considers, and `pkg withdraw PKGDIR VERSION REASON NAME...` lets a
 group withdraw a release.
+
+`pkg resolve`, given what `pkg install` is given, prints what an install
+would do (a line a package, `install NAME VERSION epoch N pin SOURCE` or
+`installed already NAME VERSION`) and changes nothing. `pkg list [--project
+DIR]` prints each installed package, its version and how it stands against
+`trust.lock` (`locked`, `not in trust.lock`, or how they differ). While
+`install` or `resolve` works it answers `status` (what it is doing: the
+source it fetches, the package it examines, the step of its plan) and `quit`
+(stop before the next of those, leaving `packages/` as it was; exit code 3),
+announced as `pkg` (`--name NAME` for another) so `signal_discover_one`
+finds it; `--progress FILE` also writes each of those steps to FILE as it
+starts.
 
 Each of the repository's own packages has a group of one member, the
 owner's key, with a genesis in its `trust/log/` and a release certificate

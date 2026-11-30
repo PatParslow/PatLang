@@ -1,0 +1,263 @@
+# Runs packages/tools/spec/pkg.feature, from the repository root:
+#
+#   ./self_hosting/build/v2_interp.exe packages/tools/spec/run_spec.patlang [feature file]
+#
+# It builds pkg (packages/tools/pkg.patlang) with v2 under spec_out()/pkg_tool/,
+# once a run, and drives it as a user would: each scenario publishes its
+# packages with pkg, pins them in a consumer's profile with pkg, and works in
+# a project of its own there. The exit code is 0 when every check passes, 1
+# otherwise.
+include "../../../self_hosting/lib/includes.patlang"
+include "../../../self_hosting/lib/gherkin.patlang"
+include "../../../self_hosting/lib/v2_engines.patlang"
+include "../../../self_hosting/lib/program_run.patlang"
+include "../../../self_hosting/lib/signal_discovery.patlang"
+include "../../installer/installer.patlang"
+
+make a function called pt_tag returns t
+  let tag = random_bytes(4)
+  return tag[0] + "_" + tag[1] + "_" + tag[2] + "_" + tag[3]
+end
+
+make a function called pt_backslashes takes path returns out
+  let b = bytes_from_str(path)
+  let i = 0
+  while i < bytes_len(b) do
+    if bytes_get(b, i) == 47 then
+      bytes_set(b, i, 92)
+    end
+    let i = i + 1
+  end
+  return bytes_to_str(b)
+end
+
+# pkg with args, started through cmd so its output goes to out: the process.
+# No argument may hold a space or a character cmd reads (none here does).
+make a function called pt_start takes exe, args, out returns pid
+  let line = pt_backslashes(exe) + " " + str_join(args, " ") + " > " + pt_backslashes(out) + " 2>&1"
+  return spawn("cmd", "/c", line)
+end
+
+# pkg with args run to its end: [exit code, what it printed].
+make a function called pt_run takes ctx, args returns r
+  let out = ctx_get(ctx, "base") + "/out_" + pt_tag() + ".txt"
+  let code = wait(pt_start(ctx_get(ctx, "pkg"), args, out))
+  let text = ""
+  if file_exists(out) then
+    let text = read_file(out)
+  end
+  return [code, text]
+end
+
+# the last word of what pkg printed (genesis prints "genesis HASH")
+make a function called pt_last_word takes text returns w
+  let words = tr_manifest_words(str_trim(text))
+  return words[list_len(words) - 1]
+end
+
+make a function called pt_write_package takes dir, name, version, depends, body returns ok
+  make_directory(dir)
+  write_file(dir + "/" + name + ".patlang", body)
+  let b = sb_new()
+  sb_push(b, "package " + name + chr(10) + "version " + version + chr(10) + "entry " + name + ".patlang" + chr(10) + "include " + name + ".patlang" + chr(10))
+  if depends != "" then
+    sb_push(b, "depends " + depends + chr(10))
+  end
+  sb_push(b, "file " + name + ".patlang sha256 " + sha256_file_hex(dir + "/" + name + ".patlang") + chr(10))
+  write_file(dir + "/manifest.pkg", sb_str(b))
+  return true
+end
+
+# genesis, propose, sign and certify with pkg: the genesis hash, or "" when
+# a step failed (its output printed)
+make a function called pt_publish takes ctx, dir, version returns hash
+  let pub = ctx_get(ctx, "pub")
+  let g = pt_run(ctx, ["--profile", pub, "genesis", dir, "owner"])
+  let p = pt_run(ctx, ["--profile", pub, "propose", dir])
+  let s = pt_run(ctx, ["--profile", pub, "sign", dir, version, "owner"])
+  let c = pt_run(ctx, ["--profile", pub, "certify", dir, version])
+  if (g[0] != 0) or (p[0] != 0) or (s[0] != 0) or (c[0] != 0) then
+    print(g[1] + p[1] + s[1] + c[1])
+    return ""
+  end
+  return pt_last_word(g[1])
+end
+
+make a function called st_pt_sources takes ctx returns ok
+  # pkg is built once a run
+  let exe = spec_out() + "/pkg_tool/pkg.exe"
+  if not vfs_exists("/pt/built") then
+    make_directory(spec_out() + "/pkg_tool")
+    let b = v2_compile(["packages/tools/pkg.patlang", exe, "--workers", "4"])
+    if not b[1] then
+      return expect(ctx, "pkg builds", b[0], "v2: " + exe)
+    end
+    vfs_write("/pt/built", "1")
+  end
+  let base = path_absolute(spec_out() + "/pkg_tool/run_" + pt_tag())
+  make_directory(base)
+  let src = base + "/src"
+  make_directory(src)
+  ctx_set(ctx, "pkg", path_absolute(exe))
+  ctx_set(ctx, "base", base)
+  ctx_set(ctx, "src", src)
+  ctx_set(ctx, "pub", base + "/pub")
+  ctx_set(ctx, "profile", base + "/consumer")
+  let key = pt_run(ctx, ["--profile", base + "/pub", "keygen", "owner"])
+  pt_write_package(src + "/deflate", "deflate", "0.2.0", "", "make a function called deflate_twice takes x returns y" + chr(10) + "  return x * 2" + chr(10) + "end" + chr(10))
+  pt_write_package(src + "/zip", "zip", "0.2.0", "deflate >= 0.2.0, < 0.3.0", "include \"../deflate/deflate.patlang\"" + chr(10) + "make a function called zip_four takes x returns y" + chr(10) + "  return deflate_twice(deflate_twice(x))" + chr(10) + "end" + chr(10))
+  let gd = pt_publish(ctx, src + "/deflate", "0.2.0")
+  let gz = pt_publish(ctx, src + "/zip", "0.2.0")
+  ctx_set(ctx, "pin_deflate", gd)
+  ctx_set(ctx, "pin_zip", gz)
+  return expect(ctx, "published with pkg: " + key, [key[0], gd != "", gz != ""], [0, true, true])
+end
+
+make a function called st_pt_consumer takes ctx returns ok
+  let profile = ctx_get(ctx, "profile")
+  let a = pt_run(ctx, ["--profile", profile, "pin", "deflate", ctx_get(ctx, "pin_deflate")])
+  let b = pt_run(ctx, ["--profile", profile, "pin", "zip", ctx_get(ctx, "pin_zip")])
+  let project = ctx_get(ctx, "base") + "/project"
+  make_directory(project)
+  ctx_set(ctx, "project", project)
+  return expect(ctx, "both pinned: " + a[1] + b[1], [a[0], b[0]], [0, 0])
+end
+
+make a function called pt_with_sources takes ctx, cmd returns r
+  return pt_run(ctx, ["--profile", ctx_get(ctx, "profile"), cmd, "zip", "--from", ctx_get(ctx, "src"), "--project", ctx_get(ctx, "project"), "--name", "pkg_" + pt_tag()])
+end
+
+make a function called st_pt_resolve takes ctx returns ok
+  ctx_set(ctx, "run", pt_with_sources(ctx, "resolve"))
+  return true
+end
+
+make a function called st_pt_install takes ctx returns ok
+  ctx_set(ctx, "run", pt_with_sources(ctx, "install"))
+  return true
+end
+
+make a function called st_pt_list takes ctx returns ok
+  ctx_set(ctx, "run", pt_run(ctx, ["list", "--project", ctx_get(ctx, "project")]))
+  return true
+end
+
+make a function called st_pt_verify takes ctx returns ok
+  ctx_set(ctx, "run", pt_run(ctx, ["--profile", ctx_get(ctx, "profile"), "verify", ctx_get(ctx, "project") + "/packages/zip"]))
+  return true
+end
+
+make a function called st_pt_change_installed takes ctx returns ok
+  append_file(ctx_get(ctx, "project") + "/packages/zip/zip.patlang", "# changed where it is installed" + chr(10))
+  return true
+end
+
+make a function called st_pt_prints_two takes ctx returns ok
+  let r = ctx_get(ctx, "run")
+  return expect(ctx, "printed", [r[0], split_lines(r[1])], [0, [step_arg(ctx, "a"), step_arg(ctx, "b")]])
+end
+
+make a function called st_pt_prints_one takes ctx returns ok
+  let r = ctx_get(ctx, "run")
+  return expect(ctx, "printed", [r[0], split_lines(r[1])], [0, [step_arg(ctx, "a")]])
+end
+
+make a function called st_pt_refused_file takes ctx returns ok
+  let r = ctx_get(ctx, "run")
+  return expect(ctx, "refused: " + r[1], [r[0], str_starts_with(r[1], "refused "), str_contains(r[1], "zip.patlang")], [1, true, true])
+end
+
+make a function called st_pt_untouched takes ctx returns ok
+  let project = ctx_get(ctx, "project")
+  return expect(ctx, "the project", [file_exists(project + "/packages"), file_exists(project + "/trust.lock")], [false, false])
+end
+
+# ---- watched while it fetches ----
+
+# A server that takes one connection and holds it, saying nothing, until
+# /pt/release is written: the port it listens on, its thread in ctx.
+make a function called st_pt_stalling_source takes ctx returns ok
+  vfs_delete("/pt/release")
+  let port = tcp_listen(0)
+  let server = thread_spawn(|| do
+    let conn = tcp_accept(port)
+    while not vfs_exists("/pt/release") do
+      sleep_ms(20)
+    end
+    tcp_close(conn)
+    return true
+  end)
+  ctx_set(ctx, "server", server)
+  ctx_set(ctx, "url", "https://127.0.0.1:" + port + "/packages.zip")
+  return true
+end
+
+make a function called st_pt_start_watched takes ctx returns ok
+  let base = ctx_get(ctx, "base")
+  let name = "pkg_watched_" + pt_tag()
+  let progress = base + "/progress.txt"
+  let out = base + "/watched.txt"
+  let pid = pt_start(ctx_get(ctx, "pkg"), ["--profile", ctx_get(ctx, "profile"), "install", "zip", "--from", ctx_get(ctx, "url"), "--project", ctx_get(ctx, "project"), "--name", name, "--progress", progress], out)
+  ctx_set(ctx, "pid", pid)
+  ctx_set(ctx, "progress", progress)
+  ctx_set(ctx, "out", out)
+  # it announces itself before it starts the work
+  let found = ["", []]
+  while (found[0] == "") and is_alive(pid) do
+    sleep_ms(50)
+    let found = signal_discover_one(name, 600000)
+  end
+  ctx_set(ctx, "port", to_num(found[0]))
+  return expect(ctx, "pkg announced itself", found[0] != "", true)
+end
+
+make a function called st_pt_status_fetching takes ctx returns ok
+  let port = ctx_get(ctx, "port")
+  let want = "fetching " + ctx_get(ctx, "url") + " (source 1 of 1)"
+  # "starting" until the work's thread reaches the fetch
+  let status = signal_query(port, "status", "")
+  while (status == "starting") and is_alive(ctx_get(ctx, "pid")) do
+    sleep_ms(20)
+    let status = signal_query(port, "status", "")
+  end
+  return expect(ctx, "status during the fetch", status, want)
+end
+
+make a function called st_pt_quit takes ctx returns ok
+  return expect(ctx, "quit", signal_query(ctx_get(ctx, "port"), "quit", ""), "stopping")
+end
+
+make a function called st_pt_release takes ctx returns ok
+  vfs_write("/pt/release", "1")
+  return thread_result(ctx_get(ctx, "server"))
+end
+
+make a function called st_pt_refused_source takes ctx returns ok
+  let code = wait(ctx_get(ctx, "pid"))
+  let out = read_file(ctx_get(ctx, "out"))
+  let progress = split_lines(read_file(ctx_get(ctx, "progress")))
+  let project = ctx_get(ctx, "project")
+  let got = [code, str_starts_with(out, "refused zip : source: source: " + ctx_get(ctx, "url") + ": fetching it: "), progress, file_exists(project + "/packages/zip"), file_exists(project + "/packages/deflate")]
+  return expect(ctx, "refused: " + out, got, [1, true, ["fetching " + ctx_get(ctx, "url") + " (source 1 of 1)"], false, false])
+end
+
+let ctx = ctx_new()
+step(ctx, "pkg built, and sources holding deflate 0.2.0, and zip 0.2.0 depending on deflate, each released with pkg by a group of its own", "st_pt_sources")
+step(ctx, "a consumer's profile pinning both genesis hashes with pkg pin, and an empty project", "st_pt_consumer")
+step(ctx, "pkg resolves zip from the sources", "st_pt_resolve")
+step(ctx, "pkg installs zip from the sources", "st_pt_install")
+step(ctx, "pkg lists the project", "st_pt_list")
+step(ctx, "pkg verifies the installed zip", "st_pt_verify")
+step(ctx, "the installed zip's file is changed", "st_pt_change_installed")
+step(ctx, "it prints \"{a}\" then \"{b}\", exiting 0", "st_pt_prints_two")
+step(ctx, "it prints \"{a}\", exiting 0", "st_pt_prints_one")
+step(ctx, "it prints a refusal naming zip.patlang, exiting 1", "st_pt_refused_file")
+step(ctx, "the project holds no packages/ and no trust.lock", "st_pt_untouched")
+step(ctx, "an https source on this machine whose server takes the connection and says nothing until told", "st_pt_stalling_source")
+step(ctx, "pkg starts installing zip from it, announced under a name of its own, writing its progress to a file", "st_pt_start_watched")
+step(ctx, "a status query finds it fetching that source, as source 1 of 1", "st_pt_status_fetching")
+step(ctx, "a quit is answered \"stopping\"", "st_pt_quit")
+step(ctx, "the server closes the connection", "st_pt_release")
+step(ctx, "pkg refuses the source, exiting 1, its progress file names the fetch, and the project holds no packages", "st_pt_refused_source")
+# --list names the feature files (the gates run each); a failure exits 1
+run_suite(ctx, ["packages/tools/spec/pkg.feature"], argv())

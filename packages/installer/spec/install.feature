@@ -41,6 +41,30 @@ Feature: installing packages from local sources: pkg install
   Scenario: a crash at any step leaves packages/ as it was, or is finished by the next run
     Then an install of zip stopped after each of its steps leaves packages/ as it was before the commit is written, and whole after the next run from then on
 
+  Scenario: resolving zip plans deflate then zip, and changes nothing
+    When zip is resolved from the sources
+    Then the plan installs deflate 0.2.0 and then zip 0.2.0, each pinned given
+    And the project's packages/ holds nothing
+    And the project has no trust.lock
+
+  Scenario: once zip is installed, resolving it plans nothing, and the list gives both locked
+    When zip is installed from the sources
+    And zip is resolved from the sources
+    Then the plan installs nothing, deflate 0.2.0 and zip 0.2.0 being installed already
+    And the list gives deflate 0.2.0 and zip 0.2.0, each locked
+
+  Scenario: the list says where an installed package differs from trust.lock
+    When zip is installed from the sources
+    And deflate's installed manifest is changed
+    Then the list gives deflate 0.2.0 as differing from trust.lock in its manifest, and zip 0.2.0 locked
+
+  Scenario: an empty project lists nothing
+    Then the list of the project is empty
+
+  Scenario: an install told to stop before any of its steps stops there, leaving packages/ as it was
+    Then an install of zip reports, before each, the candidates it examines, the resolution, each step of its plan and the commit
+    And told to stop at each of those, it stops there, leaving packages/ holding nothing and no staging directory
+
   Scenario: the lock file holds a project to the versions it was installed with
     When zip is installed from the sources
     And the sources gain deflate 0.2.1, released by deflate's group
