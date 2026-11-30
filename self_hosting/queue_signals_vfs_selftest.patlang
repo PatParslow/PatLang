@@ -9,6 +9,28 @@ include "lib/includes.patlang"
 include "lib/gherkin.patlang"
 include "lib/queue.patlang"
 include "lib/signals.patlang"
+include "lib/cost_check.patlang"
+
+# A topic's whole life: n messages published, then each consumed and acked in
+# turn. In cycles.
+make a function called queue_life_cost takes topic, n returns cycles
+  queue_remove_topic(topic)
+  let t = cpu_cycles()
+  let i = 0
+  while i < n do
+    queue_publish(topic, "job " + i)
+    let i = i + 1
+  end
+  let k = 0
+  while k < n do
+    queue_consume(topic)
+    queue_ack(topic, k)
+    let k = k + 1
+  end
+  let c = cpu_cycles() - t
+  queue_remove_topic(topic)
+  return c
+end
 
 let ctx = ctx_new()
 context_hold(ctx)
@@ -45,6 +67,31 @@ queue_publish(ta, "from a")
 let cm = queue_consume_multi([ta, tb])
 expect(ctx, "consume_multi checks topics in order", cm[1], "from a")
 expect(ctx, "pending_multi spans topics", list_len(queue_pending_multi([ta, tb])), 2)
+
+# Given messages acked out of order, when the topic is read, then each
+# message still pending is found, and none acked is.
+let x0 = queue_publish("order", "a")
+let x1 = queue_publish("order", "b")
+let x2 = queue_publish("order", "c")
+queue_ack("order", x1)
+expect(ctx, "a later message acked first: the oldest is still consumed", queue_consume("order"), "a")
+queue_ack("order", x0)
+expect(ctx, "then the one after the acked one", [queue_consume("order"), queue_pending("order")], ["c", ["" + x2]])
+queue_ack("order", x2)
+expect(ctx, "all acked: nothing to consume", queue_consume("order"), "")
+expect(ctx, "acking a message that does not exist changes nothing", [queue_ack("order", 99), queue_pending("order")], [true, []])
+expect(ctx, "every message is still read back, acked", list_len(q_read("order")), 3)
+# q_write replaces a topic's content, and may put a pending message among
+# ids already acked
+q_write("order", [[0, "pending", "again"]])
+expect(ctx, "a pending message q_write puts back is consumed", [queue_consume("order"), queue_pending("order")], ["again", ["0"]])
+expect(ctx, "the next id is after every id the topic has had", queue_publish("order", "d"), 3)
+
+# When a topic's life is four times as long, then it costs at most eight
+# times as much (linear gives four; reading every message on each consume
+# and ack, as before 2026-11-30, gave sixteen).
+let best = cheapest_cycles([|| do return queue_life_cost("life", 100) end, || do return queue_life_cost("life", 400) end], cost_rounds())
+expect(ctx, "a topic's life four times as long costs at most eight times as much (" + best[0] + " and " + best[1] + " cycles)", best[1] <= 8 * best[0], true)
 
 # --- signals on the vfs driver ---
 signal_use_driver("vfs")

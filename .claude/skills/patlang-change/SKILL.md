@@ -62,7 +62,10 @@ report which steps ran and which did not.
 - its path in `self_hosting/tools/run_selftests.patlang`'s list, or in the
   retired list with a reason; the repository checks fail otherwise;
 - scratch files under `spec_out()` (from `lib/v2_engines.patlang`), never in the
-  source tree;
+  source tree, cleared at the start: the gates give a unit the same directory
+  every run, so a program that resumes from files it finds (the crawler) picks
+  up the last run's state. Run a new selftest twice with one
+  `PATLANG_SPEC_OUT` to check;
 - programs it writes run through `lib/program_run.patlang` (`run_interpreted`,
   `run_compiled`, `printed`); a library they include is named by
   `path_absolute(...)`;

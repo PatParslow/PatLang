@@ -42,6 +42,19 @@
 # where it does not. queue_use_driver("vfs") or queue_use_driver("fs")
 # forces one; every queue_* call behaves the same on either.
 #
+# The head. Each topic keeps, beside its counter, the id of its head
+# (q_dir()/<topic>/.head, or the vfs key .../.head): no message below it is
+# pending. queue_consume and queue_pending read from the head on, and an ack
+# of the head message moves it past every message acked after it, so each
+# message is read a bounded number of times over a topic's life and a
+# consume or ack costs the same however many messages came before. (Before
+# 2026-11-30 consume, pending and ack each read or listed every message the
+# topic had ever held, acked ones too: a topic's life was quadratic.) The
+# head is a lower bound, so a head that is stale (a crash before it was
+# written, or two readers writing it in turn) costs a few reads and is never
+# wrong. Only q_write can put a pending message below it, so q_write moves
+# it back; q_write, like the counter, has a single writer.
+#
 # NOTE on style: q_dir() is a function, not a top-level `let`, for the same
 # reason build_daemon.patlang's "constants" all are -- see that file's own
 # header comment and [[patlang-backlog]] item 10.
@@ -153,6 +166,73 @@ make a function called q_counter_key takes topic returns key
   return q_msg_prefix(topic) + ".seq"
 end
 
+make a function called q_head_path takes topic returns path
+  return q_msg_dir(topic) + "/.head"
+end
+
+make a function called q_head_key takes topic returns key
+  return q_msg_prefix(topic) + ".head"
+end
+
+# The head (see this file's header): 0 for a topic that has none yet, and
+# never past the counter.
+make a function called q_get_head takes topic returns head
+  let text = ""
+  if queue_driver() == "vfs" then
+    if vfs_exists(q_head_key(topic)) then
+      let text = vfs_read(q_head_key(topic))
+    end
+  elif file_exists(q_head_path(topic)) == true then
+    let text = read_file(q_head_path(topic))
+  end
+  # a write cut short leaves a prefix of the digits: a smaller head, or none
+  if text == "" then
+    return 0
+  end
+  let head = to_num(text)
+  let counter = q_get_counter(topic)
+  if head > counter then
+    return counter
+  end
+  return head
+end
+
+make a function called q_set_head takes topic, head returns done
+  if queue_driver() == "vfs" then
+    vfs_write(q_head_key(topic), "" + head)
+  else
+    write_file(q_head_path(topic), "" + head)
+  end
+  return true
+end
+
+make a function called q_message_exists takes topic, id returns yes
+  if queue_driver() == "vfs" then
+    return vfs_exists(q_msg_prefix(topic) + q_pad(id))
+  end
+  return file_exists(q_msg_dir(topic) + "/" + q_pad(id)) == true
+end
+
+# The id of the topic's first pending message, from its head on; the counter
+# when none is pending. The head is moved to it, if it was behind.
+make a function called q_first_pending takes topic returns id
+  let head = q_get_head(topic)
+  let counter = q_get_counter(topic)
+  let id = head
+  let found = false
+  while (not found) and (id < counter) do
+    if q_message_exists(topic, id) and (q_unpack_status_payload(q_read_message(topic, q_pad(id)))[0] == "pending") then
+      let found = true
+    else
+      let id = id + 1
+    end
+  end
+  if id != head then
+    q_set_head(topic, id)
+  end
+  return id
+end
+
 make a function called q_pack_status_payload takes status, payload returns text
   return status + q_tab() + payload
 end
@@ -215,35 +295,35 @@ end
 
 # Padded message ids for a topic, oldest first (vfs_list/list_dir are both
 # already sorted, and equal-width zero-padded ids sort identically as
-# strings or numbers).
+# strings or numbers). The topic's own files, .seq and .head, start with a
+# dot; no message id does.
 make a function called q_message_ids takes topic returns ids
+  let out = vec_new()
   if queue_driver() == "vfs" then
     let prefix = q_msg_prefix(topic)
     let keys = vfs_list(prefix)
-    let out = []
     let i = 0
     while i < list_len(keys) do
       let suf = substr(keys[i], prefix.length, keys[i].length - prefix.length)
-      if suf != ".seq" then
-        let out = list_push(out, suf)
+      if not str_starts_with(suf, ".") then
+        vec_push(out, suf)
       end
       let i = i + 1
     end
-    return out
+    return vec_to_list(out)
   end
   if file_exists(q_msg_dir(topic)) != true then
     return []
   end
   let entries = list_dir(q_msg_dir(topic))
-  let out = []
   let i = 0
   while i < list_len(entries) do
-    if entries[i] != ".seq" then
-      let out = list_push(out, entries[i])
+    if not str_starts_with(entries[i], ".") then
+      vec_push(out, entries[i])
     end
     let i = i + 1
   end
-  return out
+  return vec_to_list(out)
 end
 
 make a function called q_list_contains takes xs, v returns found
@@ -332,16 +412,16 @@ end
 make a function called q_read takes topic returns rows
   q_migrate_if_old(topic)
   let ids = q_message_ids(topic)
-  let out = []
+  let out = vec_new()
   let i = 0
   let n = to_num(list_len(ids))
   while i < n do
     let padded = ids[i]
     let unpacked = q_unpack_status_payload(q_read_message(topic, padded))
-    let out = list_push(out, ["" + to_num(padded), unpacked[0], unpacked[1]])
+    vec_push(out, ["" + to_num(padded), unpacked[0], unpacked[1]])
     let i = i + 1
   end
-  return out
+  return vec_to_list(out)
 end
 
 # Replaces a topic's entire content with exactly these rows -- any
@@ -352,24 +432,10 @@ end
 make a function called q_write takes topic, rows returns done
   q_migrate_if_old(topic)
   let existing = q_message_ids(topic)
-  let keep = []
-  let i = 0
   let n = to_num(list_len(rows))
-  while i < n do
-    let row = rows[i]
-    let id = to_num(row[0])
-    q_put_message(topic, id, row[1], row[2])
-    let keep = list_push(keep, q_pad(id))
-    let i = i + 1
-  end
-  let j = 0
   let en = to_num(list_len(existing))
-  while j < en do
-    if q_list_contains(keep, existing[j]) == false then
-      q_delete_message(topic, existing[j])
-    end
-    let j = j + 1
-  end
+  # every id is below the counter, or one of rows': kept[id] says whether
+  # rows has it, so each existing message is checked in O(1)
   let max_id = -1
   let k = 0
   while k < n do
@@ -379,9 +445,42 @@ make a function called q_write takes topic, rows returns done
     end
     let k = k + 1
   end
+  let size = q_get_counter(topic)
+  if en > 0 then
+    let last = to_num(existing[en - 1]) + 1
+    if last > size then
+      let size = last
+    end
+  end
+  if max_id + 1 > size then
+    let size = max_id + 1
+  end
+  let kept = vec_new()
+  let z = 0
+  while z < size do
+    vec_push(kept, false)
+    let z = z + 1
+  end
+  let i = 0
+  while i < n do
+    let row = rows[i]
+    let id = to_num(row[0])
+    q_put_message(topic, id, row[1], row[2])
+    vec_set(kept, id, true)
+    let i = i + 1
+  end
+  let j = 0
+  while j < en do
+    if not vec_get(kept, to_num(existing[j])) then
+      q_delete_message(topic, existing[j])
+    end
+    let j = j + 1
+  end
   if max_id + 1 > q_get_counter(topic) then
     q_set_counter(topic, max_id + 1)
   end
+  # a row may be pending below the head: start from the topic's first id
+  q_set_head(topic, 0)
   return true
 end
 
@@ -400,30 +499,29 @@ end
 # genuinely been handled, so a crash between consume and ack leaves it
 # recoverable rather than silently lost.
 make a function called queue_consume takes topic returns payload
-  let rows = q_read(topic)
-  let i = 0
-  let n = to_num(list_len(rows))
-  while i < n do
-    let row = rows[i]
-    if row[1] == "pending" then
-      return row[2]
-    end
-    let i = i + 1
+  q_migrate_if_old(topic)
+  let id = q_first_pending(topic)
+  if id >= q_get_counter(topic) then
+    return ""
   end
-  return ""
+  return q_unpack_status_payload(q_read_message(topic, q_pad(id)))[1]
 end
 
 # queue_ack(topic, msg_id) -> marks the given message acked (rewrites
-# only that one message's own file/key, not the whole topic).
+# only that one message's own file/key, not the whole topic). Acking the
+# head message moves the head past it and past any acked after it.
 make a function called queue_ack takes topic, msg_id returns done
   q_migrate_if_old(topic)
-  let padded = q_pad(to_num(msg_id))
-  let existing = q_message_ids(topic)
-  if q_list_contains(existing, padded) == false then
+  let id = to_num(msg_id)
+  if not q_message_exists(topic, id) then
     return true
   end
+  let padded = q_pad(id)
   let unpacked = q_unpack_status_payload(q_read_message(topic, padded))
-  q_put_message(topic, to_num(msg_id), "acked", unpacked[1])
+  q_put_message(topic, id, "acked", unpacked[1])
+  if id == q_get_head(topic) then
+    q_first_pending(topic)
+  end
   return true
 end
 
@@ -431,18 +529,17 @@ end
 # queue "resumable": on a fresh process, this is simply whatever is still
 # unacked, read straight from storage -- no separate load/restore step.
 make a function called queue_pending takes topic returns ids
-  let rows = q_read(topic)
-  let out = []
-  let i = 0
-  let n = to_num(list_len(rows))
-  while i < n do
-    let row = rows[i]
-    if row[1] == "pending" then
-      let out = list_push(out, row[0])
+  q_migrate_if_old(topic)
+  let out = vec_new()
+  let counter = q_get_counter(topic)
+  let id = q_first_pending(topic)
+  while id < counter do
+    if q_message_exists(topic, id) and (q_unpack_status_payload(q_read_message(topic, q_pad(id)))[0] == "pending") then
+      vec_push(out, "" + id)
     end
-    let i = i + 1
+    let id = id + 1
   end
-  return out
+  return vec_to_list(out)
 end
 
 # queue_remove_topic(topic) -> done. Fully removes every message and the

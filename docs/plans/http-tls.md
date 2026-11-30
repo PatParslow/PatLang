@@ -72,8 +72,9 @@ Already there to reuse:
   `regex_vm`. It answers `status` and `quit` while a page is fetched on a thread,
   and resumes from two append-only logs in its output directory (the frontier,
   and the index of pages done), so a stopped or crashed crawl goes on without
-  fetching a finished page twice. `lib/queue.patlang` was not used: it rereads
-  every message of a topic on each call, which over a crawl is quadratic.
+  fetching a finished page twice. `lib/queue.patlang` was not used: it then
+  reread every message of a topic on each call, which over a crawl was
+  quadratic (since fixed: each topic keeps a head, 2026-11-30).
   `crawl_selftest` crawls a five-page site served by a thread of the test,
   interpreted and compiled, and stops and resumes it; the site is plain HTTP on
   loopback rather than `openssl s_server`, since HTTPS itself is `server.feature`'s

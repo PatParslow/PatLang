@@ -175,6 +175,13 @@ finished.
   next run ran the feature whole again. The record logic is in
   `self_hosting/v2/tools/gates_logic.patlang`, tested by
   `self_hosting/gates_record_selftest.patlang`.
+- **A tool that vanishes mid-run** (2026-11-30): before each unit starts, the
+  tool checks that the compiler, the interpreter once built, and the program
+  the unit runs are still there (`gt_unit_tools`, `gt_missing_tool` in
+  `gates_logic.patlang`, tested by `gates_record_selftest`). When one has
+  gone, no more units start and the run ends naming it, exit 1, the rest
+  still stale. On 2026-11-29 Windows Defender quarantined `v2.exe` mid-run
+  and 354 units each failed "could not start".
 - **`tools/edit_files.py`** has its tests as the `edit_tool` unit.
 - **Live TLS cases** (2026-11-24): `pkg_tls/server` and `pkg_installer/sources`
   (its https scenario) build a client as a Linux program and run it under WSL

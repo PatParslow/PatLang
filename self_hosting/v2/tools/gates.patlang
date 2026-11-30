@@ -811,9 +811,15 @@ make a function called gt_names_of takes units returns names
 end
 
 
-# Runs the planned units; gives [the rows after, the names that failed].
+# Runs the planned units; gives [the rows after, the names that failed, the
+# events, the tool found missing ("" if none)]. Before each unit starts, the
+# programs it needs are checked (gt_unit_tools): when one has gone, no more
+# units start, and the run ends naming it.
 make a function called gt_dispatch takes units, names, keys, rows, cap_override returns result
   let started = now_ms()
+  let interp = gt_build() + "/v2_interp.exe"
+  let interp_built = file_exists(interp)
+  let missing = ""
   # the port's number is what signal_claim gives (lib/signals.patlang)
   let port = signal_claim(0)
   signal_allow(["status", "quit"])
@@ -843,6 +849,7 @@ make a function called gt_dispatch takes units, names, keys, rows, cap_override 
         let rows = gt_record_put(rows, [u[0], gt_key_of(keys, u[0]), verdict, ms, res[2]])
         let done = list_push(done, u[0])
         if not res[0] then let failed = list_push(failed, u[0]) end
+        if res[0] and (u[0] == "interpreter") then let interp_built = true end
         sb_push(events, verdict + " " + u[0] + " " + word_div(ms, 1000) + " s " + gt_tests_line(res[1]) + chr(10))
       else
         let still = list_push(still, r)
@@ -868,11 +875,24 @@ make a function called gt_dispatch takes units, names, keys, rows, cap_override 
       sb_push(events, "quit: " + list_len(todo) + " units not started" + chr(10))
       let todo = []
     end
+    let toolchain = [gt_build() + "/v2.exe"]
+    if interp_built then let toolchain = list_push(toolchain, interp) end
     let i = 0
     while i < list_len(todo) do
       let u = gt_find(units, todo[i])
       let state = gt_ready(u, done, failed, running, todo)
-      if state == "skip" then
+      if (missing == "") and (state == "ready") then
+        let missing = gt_missing_tool(gt_unit_tools(u[5], toolchain))
+        if missing != "" then
+          sb_push(events, "stopped: " + missing + " is gone, so no more units start (" + (list_len(todo) - i) + " not started). If Windows Defender took it, Get-MpThreatDetection names it." + chr(10))
+        end
+      end
+      if missing != "" then
+        let state = "missing"
+      end
+      if state == "missing" then
+        # not started: still stale, so the next run takes it up
+      elif state == "skip" then
         let failed = list_push(failed, u[0])
         let done = list_push(done, u[0])
         sb_push(events, "skipped " + u[0] + ": a unit it needs failed" + chr(10))
@@ -888,6 +908,7 @@ make a function called gt_dispatch takes units, names, keys, rows, cap_override 
       let i = i + 1
     end
     let todo = next
+    if missing != "" then let todo = [] end
     gt_publish(port_no, gt_status_text(started, running, list_len(todo), list_len(done), failed, 0), sb_str(events))
     if (list_len(todo) == 0) and (list_len(running) == 0) then
       let looping = false
@@ -898,7 +919,7 @@ make a function called gt_dispatch takes units, names, keys, rows, cap_override 
   # the run is over: the status file names no port, so gates.sh --status and
   # --quit say nothing is running rather than query a closed port
   write_file(gt_status_path(), "finished" + chr(10) + gt_status_text(started, running, 0, list_len(done), failed, 0) + sb_str(events))
-  return [rows, failed, sb_str(events)]
+  return [rows, failed, sb_str(events), missing]
 end
 
 # The units, those that took longest last time first (an insertion sort: a
@@ -1019,7 +1040,8 @@ make a function called gt_note takes t0, text returns done
   return true
 end
 
-# A stage: plan what of these units is stale, then run it. [rows, failed].
+# A stage: plan what of these units is stale, then run it. [rows, failed, the
+# tool found missing ("" if none)].
 make a function called gt_stage takes label, units, rows, all, only_plan, cap, only returns result
   let t0 = now_ms()
   gt_note(t0, label + ": hashing the inputs of " + list_len(units) + " units")
@@ -1034,12 +1056,19 @@ make a function called gt_stage takes label, units, rows, all, only_plan, cap, o
       print("  " + names[i])
       let i = i + 1
     end
-    return [rows, []]
+    return [rows, [], ""]
   end
-  if list_len(names) == 0 then return [rows, []] end
+  if list_len(names) == 0 then return [rows, [], ""] end
   let r = gt_dispatch(units, gt_longest_first(names, rows), keys, rows, cap)
   print(r[2])
-  return [r[0], r[1]]
+  return [r[0], r[1], r[3]]
+end
+
+# Says a tool has gone, and gives the exit code for it; 0 when none has.
+make a function called gt_tool_gone takes missing returns code
+  if missing == "" then return 0 end
+  print("gates: stopped, since " + missing + " is gone; what did not run is still stale")
+  return 1
 end
 
 make a function called gt_main takes args returns code
@@ -1070,6 +1099,7 @@ make a function called gt_main takes args returns code
   let r = gt_stage("builds", gt_build_units(cores), rows, all, only_plan, cap, build_only)
   let failed = r[1]
   let rows = r[0]
+  if gt_tool_gone(r[2]) != 0 then return 1 end
   if list_len(failed) > 0 then
     print("gates: builds failed: " + failed)
     return 1
@@ -1083,6 +1113,7 @@ make a function called gt_main takes args returns code
   let units = v2_list_concat(builds, gt_suite_units(gt_suites(), rows))
   let r = gt_stage("suites", units, rows, all, only_plan, cap, only)
   let failed = r[1]
+  let gone = r[2]
   if not only_plan then
     let dropped = gt_record_prune(units)
     if dropped > 0 then print("gates: " + dropped + " record rows for units that no longer exist dropped") end
@@ -1093,6 +1124,7 @@ make a function called gt_main takes args returns code
     print("  FAILED " + failed[i] + " (" + gt_log_path(failed[i]) + ")")
     let i = i + 1
   end
+  if gt_tool_gone(gone) != 0 then return 1 end
   if list_len(failed) > 0 then return 1 end
   if gt_quitting() then
     print("gates: quit; what did not run is still stale")
