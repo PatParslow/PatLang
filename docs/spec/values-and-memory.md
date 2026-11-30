@@ -477,6 +477,13 @@ the ends. An interval prints as `[lo,hi]` and stays an interval when its ends ar
   `PATH` alone, `.exe` added when the name has no extension: never first in the current
   directory or the running program's own, where Windows would look. A name that no directory
   in `PATH` holds does not start. A name with a directory in it is that file.
+- When the environment variable `PATLANG_READS` names a file, `read_file`, `read_file_bytes`,
+  `file_exists`, `list_dir` and `dir_files` each add a line to it: `r` (read), `e` (asked
+  whether it exists) or `l` (listed), a tab, and the path in full (`path_absolute`). Each line
+  is one appending write, so the programs a run starts, which inherit the variable, add to the
+  same file without losing lines. The gates use it to rerun only what a change can affect
+  (`docs/plans/gates.md`); `self_hosting/read_trace_selftest.patlang` checks it interpreted,
+  compiled and on Linux.
 - `list_dir(path)` gives a directory's entries, sorted, a subdirectory's name ending in `/`. A
   path with no directory to read gives `[]`, as `read_file` gives `""` for a file it cannot
   read, and the program goes on; `file_exists` tells a missing path from an empty directory.

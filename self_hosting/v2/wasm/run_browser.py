@@ -8,7 +8,10 @@ page in a new headless Chrome profile, and waits for the page to post its
 result. The program's output goes to stdout and its exit code is this
 script's. CHROME names the browser when it is not in the usual place. Each
 --files DIR gives the program every file under DIR to read, at its path
-relative to the current directory: the page fetches them as one bundle.
+relative to the current directory: the page fetches them as one bundle. When
+PATLANG_READS names a file, each directory walked and each file given are
+recorded there, as the native runtime records what a program reads (spec,
+values-and-memory.md), so the gates know this run read them.
 """
 import base64
 import json
@@ -30,6 +33,14 @@ CHROMES = [
 ]
 
 
+def record(kind, path):
+    """A line of the PATLANG_READS record, when there is one."""
+    reads = os.environ.get("PATLANG_READS", "")
+    if reads:
+        with open(reads, "a") as f:
+            f.write(kind + "\t" + os.path.abspath(path).replace("\\", "/") + "\n")
+
+
 def bundle(dirs):
     """The files under each directory, as the page fetches them: JSON mapping
     each path, relative to the current directory with "/" between its parts,
@@ -37,8 +48,10 @@ def bundle(dirs):
     files = {}
     for d in dirs:
         for root, _subdirs, names in os.walk(d):
+            record("l", root)
             for name in names:
                 full = os.path.join(root, name)
+                record("r", full)
                 with open(full, "rb") as f:
                     files[os.path.relpath(full).replace("\\", "/")] = base64.b64encode(f.read()).decode()
     return json.dumps(files).encode()

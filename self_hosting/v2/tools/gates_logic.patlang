@@ -115,3 +115,256 @@ make a function called gt_missing_tool takes tools returns missing
   end
   return ""
 end
+
+# ---- a map of strings ----
+#
+# [count, buckets], found by str_hash; the buckets double when they hold two
+# keys each on average. An entry is [key, value].
+
+make a function called gt_map_new returns m
+  let m = vec_new()
+  vec_push(m, 0)
+  vec_push(m, gt_map_buckets(64))
+  return m
+end
+
+make a function called gt_map_buckets takes n returns buckets
+  let buckets = vec_new()
+  let i = 0
+  while i < n do
+    vec_push(buckets, vec_new())
+    let i = i + 1
+  end
+  return buckets
+end
+
+make a function called gt_map_bucket takes buckets, key returns bucket
+  return vec_get(buckets, word_and(str_hash(key), vec_len(buckets) - 1))
+end
+
+make a function called gt_map_get takes m, key, missing returns value
+  let bucket = gt_map_bucket(vec_get(m, 1), key)
+  let i = 0
+  while i < vec_len(bucket) do
+    if vec_get(bucket, i)[0] == key then
+      return vec_get(bucket, i)[1]
+    end
+    let i = i + 1
+  end
+  return missing
+end
+
+make a function called gt_map_put takes m, key, value returns done
+  let bucket = gt_map_bucket(vec_get(m, 1), key)
+  let i = 0
+  while i < vec_len(bucket) do
+    if vec_get(bucket, i)[0] == key then
+      vec_set(bucket, i, [key, value])
+      return true
+    end
+    let i = i + 1
+  end
+  vec_push(bucket, [key, value])
+  vec_set(m, 0, vec_get(m, 0) + 1)
+  let buckets = vec_get(m, 1)
+  if vec_get(m, 0) > 2 * vec_len(buckets) then
+    let bigger = gt_map_buckets(2 * vec_len(buckets))
+    let b = 0
+    while b < vec_len(buckets) do
+      let old = vec_get(buckets, b)
+      let k = 0
+      while k < vec_len(old) do
+        vec_push(gt_map_bucket(bigger, vec_get(old, k)[0]), vec_get(old, k))
+        let k = k + 1
+      end
+      let b = b + 1
+    end
+    vec_set(m, 1, bigger)
+  end
+  return true
+end
+
+# ---- what a unit read ----
+#
+# Each unit's programs run with PATLANG_READS naming a record, to which the
+# runtime adds a line for each file read ("r"), asked after ("e") or
+# directory listed ("l"): the kind, a tab and the path in full. After the run
+# the tool keeps, as the unit's manifest, each repository path in it with a
+# fingerprint of what it held, and the unit is fresh only while every
+# fingerprint still matches. So a change reruns only the units that read what
+# changed, whatever their declared inputs. Paths under self_hosting/build
+# (what builds and runs write) and outside the repository are left out: what
+# a build makes is covered by the unit needing that build, and the system's
+# own files are not the repository's.
+
+make a function called gt_lower takes text returns out
+  let b = bytes_from_str(text)
+  let i = 0
+  while i < bytes_len(b) do
+    let c = bytes_get(b, i)
+    if (c >= 65) and (c <= 90) then
+      bytes_set(b, i, c + 32)
+    end
+    let i = i + 1
+  end
+  return bytes_to_str(b)
+end
+
+# A path in a record as the repository's relative path, in lower case (the
+# file system's names are the same in any case); "" for one left out. WSL's
+# /mnt/d/x is d:/x. root is the repository's path in full, in lower case,
+# ending in "/".
+make a function called gt_trace_key takes path, root returns rel
+  let p = gt_lower(path)
+  if str_starts_with(p, "/mnt/") and (str_len(p) >= 7) and (substr(p, 6, 1) == "/") then
+    let p = substr(p, 5, 1) + ":" + substr(p, 6, str_len(p) - 6)
+  end
+  let whole = substr(root, 0, str_len(root) - 1)
+  if p == whole then
+    return "."
+  end
+  if not str_starts_with(p, root) then
+    return ""
+  end
+  let rel = substr(p, str_len(root), str_len(p) - str_len(root))
+  if (rel == "self_hosting/build") or str_starts_with(rel, "self_hosting/build/") or (rel == ".git") or str_starts_with(rel, ".git/") then
+    return ""
+  end
+  return rel
+end
+
+# [whether every line could be read, [kind, path] for each path kept, each
+# once, in the order first read].
+make a function called gt_trace_entries takes text, root returns result
+  let out = vec_new()
+  let seen = gt_map_new()
+  let lines = split_lines(text)
+  let i = 0
+  while i < list_len(lines) do
+    let line = lines[i]
+    if line != "" then
+      let kind = substr(line, 0, 1)
+      if (str_len(line) < 3) or (substr(line, 1, 1) != chr(9)) or ((kind != "r") and (kind != "e") and (kind != "l")) then
+        return [false, []]
+      end
+      let rel = gt_trace_key(substr(line, 2, str_len(line) - 2), root)
+      let id = kind + chr(9) + rel
+      if (rel != "") and (gt_map_get(seen, id, false) == false) then
+        gt_map_put(seen, id, true)
+        vec_push(out, [kind, rel])
+      end
+    end
+    let i = i + 1
+  end
+  return [true, vec_to_list(out)]
+end
+
+# What path holds now, as its kind sees it: a file's text ("r"), whether it
+# is there ("e"), a directory's names ("l"); "-" for none.
+make a function called gt_fingerprint takes kind, path returns fp
+  if kind == "e" then
+    if file_exists(path) then
+      return "1"
+    end
+    return "0"
+  end
+  if not file_exists(path) then
+    return "-"
+  end
+  if kind == "l" then
+    return "" + hash_string(str_join(list_dir(path), chr(10)))
+  end
+  return "" + hash_string(read_file(path))
+end
+
+# A fingerprint, from known (kind, tab, path to fingerprint) when it is there:
+# the planner takes each before the units run, so a file changed while a unit
+# ran keeps the older one and the unit runs again. known is only read here,
+# since the units run on threads.
+make a function called gt_fingerprint_known takes known, kind, path returns fp
+  let fp = gt_map_get(known, kind + chr(9) + path, "")
+  if fp != "" then
+    return fp
+  end
+  return gt_fingerprint(kind, path)
+end
+
+# [kind, path, fingerprint] for each entry.
+make a function called gt_manifest_rows takes entries, known returns rows
+  let out = vec_new()
+  let i = 0
+  while i < list_len(entries) do
+    let e = entries[i]
+    vec_push(out, [e[0], e[1], gt_fingerprint_known(known, e[0], e[1])])
+    let i = i + 1
+  end
+  return vec_to_list(out)
+end
+
+make a function called gt_manifest_text takes rows returns text
+  let b = sb_new()
+  sb_push(b, "manifest" + chr(10))
+  let i = 0
+  while i < list_len(rows) do
+    sb_push(b, rows[i][0] + chr(9) + rows[i][1] + chr(9) + rows[i][2] + chr(10))
+    let i = i + 1
+  end
+  return sb_str(b)
+end
+
+# [whether text is a whole manifest, its rows].
+make a function called gt_manifest_parse takes text returns result
+  let lines = split_lines(text)
+  if (list_len(lines) == 0) or (lines[0] != "manifest") then
+    return [false, []]
+  end
+  let out = vec_new()
+  let i = 1
+  while i < list_len(lines) do
+    let line = lines[i]
+    if line != "" then
+      let fields = gt_split_on_tabs(line)
+      if list_len(fields) != 3 then
+        return [false, []]
+      end
+      vec_push(out, fields)
+    end
+    let i = i + 1
+  end
+  return [true, vec_to_list(out)]
+end
+
+make a function called gt_split_on_tabs takes line returns fields
+  let b = bytes_from_str(line)
+  let out = vec_new()
+  let from = 0
+  let k = 0
+  while k <= bytes_len(b) do
+    if (k == bytes_len(b)) or (bytes_get(b, k) == 9) then
+      vec_push(out, bytes_to_str(bytes_slice(b, from, k - from)))
+      let from = k + 1
+    end
+    let k = k + 1
+  end
+  return vec_to_list(out)
+end
+
+# Whether every fingerprint in rows still matches. seen keeps each one worked
+# out, so a path many units read is fingerprinted once a run.
+make a function called gt_manifest_fresh takes rows, seen returns yes
+  let i = 0
+  while i < list_len(rows) do
+    let r = rows[i]
+    let id = r[0] + chr(9) + r[1]
+    let fp = gt_map_get(seen, id, "")
+    if fp == "" then
+      let fp = gt_fingerprint(r[0], r[1])
+      gt_map_put(seen, id, fp)
+    end
+    if fp != r[2] then
+      return false
+    end
+    let i = i + 1
+  end
+  return true
+end

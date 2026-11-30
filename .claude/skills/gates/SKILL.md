@@ -46,8 +46,9 @@ Edit nothing it reads. The compiler unit reads `self_hosting/v2/runtime/` and
 - **A feature file** in an existing suite: nothing to do; the runner's `--list`
   names it.
 - **A selftest**: add it to `self_hosting/tools/run_selftests.patlang`. It becomes
-  `selftests/NAME`, hashed with the files it includes. Data it reads outside its
-  includes goes in the selftests suite's input list in `gt_suites`.
+  `selftests/NAME`. What it and the programs it starts read is recorded; only a
+  file a non-PatLang tool reads (Python, Node) goes in the selftests suite's input
+  list in `gt_suites`.
 - **A suite**: an entry in `gt_suites`: name, program (the interpreter), its
   arguments before the feature file or program, the units it needs, its inputs,
   and a lane ("" for none). The runner must answer `--list` and exit 1 on failure.
@@ -58,12 +59,24 @@ Edit nothing it reads. The compiler unit reads `self_hosting/v2/runtime/` and
 - **A build or a tool test**: an entry in `gt_build_units` with `gt_unit(name,
   needs, inputs, cores, lane, ["cmd", program, args], product)`; `edit_tool`
   is the example for a Python test.
-- **Inputs**: `["program", path]` hashes a file with everything it includes,
-  `["file", path]` one file, `["dir", path]` a tree, `["dir_except", path, [names]]`
-  a tree without some subdirectories. Generated files (`.exe`, `.log`, ...) and any
-  `build` directory are left out. An input that is missing means a stale verdict;
-  an input that is too wide means needless reruns (part2 once reran for every
-  change under `self_hosting/tools`).
+- **What a unit read** is recorded as it runs: every PatLang program a unit starts
+  (on Windows and under WSL) writes each file it reads, asks after or lists to
+  `build/gates/reads/UNIT.trace`, and the unit is stale when any of them changes
+  (`UNIT.manifest` holds each path's fingerprint). So PatLang's own reads (the
+  libraries, the fixtures, the packages, a scenario's `{root}` files) are never
+  declared.
+- **Inputs** are declared only for what PatLang does not read: what Python, Node,
+  the browser, git or openssl read. `["program", path]` hashes a file with
+  everything it includes, `["file", path]` one file, `["dir", path]` a tree,
+  `["dir_except", path, [names]]` a tree without some subdirectories. Generated
+  files (`.exe`, `.log`, ...) and any `build` directory are left out. An input that
+  is missing means a stale verdict; one that is too wide means needless reruns
+  (every suite once declared `self_hosting/lib` whole, and any library change
+  reran about 900 units).
+- **Check a change reruns what it should:** `gates.sh --plan --only UNIT` after
+  touching a file the unit reads lists it, and after touching one it does not,
+  does not. Restore a touched file to its exact bytes: `git checkout` here writes
+  CRLF where the file had LF, which is a change.
 - Check the plan: `gates.sh --plan` should list the new units and nothing that has
   no reason to be stale.
 

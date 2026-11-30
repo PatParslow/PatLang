@@ -50,7 +50,3 @@ Feature: the repository keeps its own rules
     When its code is searched for extern_call, and the two OS files for the functions they define
     Then only os_windows.patlang calls a Windows library, only os_linux.patlang makes a system call, and the two define the same names
 
-  Scenario: every file a language scenario includes by its path from the root is a gates input
-    Given every spec_library/language feature's lines of the form include "{root}/PATH"
-    When gates.patlang is searched for PATH, or for a directory holding it
-    Then each is there, so a change to the file makes the language suites stale

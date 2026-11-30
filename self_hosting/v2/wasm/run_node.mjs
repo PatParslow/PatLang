@@ -9,20 +9,31 @@
 // a program, on any machine with Node (review, test-suite recommendation 1). --fail
 // NAME:N makes the Nth call each worker makes to the host's NAME fail, as the
 // system's would, to test what the program does with it. The program's output
-// goes to stdout, and its exit code is this process's.
+// goes to stdout, and its exit code is this process's. When PATLANG_READS names
+// a file, each directory a --files walks and each file it gives the program
+// are recorded there, as the native runtime records what a program reads
+// (spec, values-and-memory.md), so the gates know this run read them.
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { appendFileSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { run } from "./launcher.mjs";
 
 const argv = process.argv.slice(2);
 const files = {};
+const reads = process.env.PATLANG_READS || "";
+function record(kind, path) {
+  if (reads) appendFileSync(reads, kind + "\t" + resolve(path).split("\\").join("/") + "\n");
+}
 function add(dir) {
+  record("l", dir);
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
     if (statSync(full).isDirectory()) add(full);
-    else files[relative(process.cwd(), full).split("\\").join("/")] = new Uint8Array(readFileSync(full));
+    else {
+      record("r", full);
+      files[relative(process.cwd(), full).split("\\").join("/")] = new Uint8Array(readFileSync(full));
+    }
   }
 }
 // --fail NAME:N makes the Nth call to the host's NAME fail (launcher.mjs, fail);

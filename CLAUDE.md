@@ -76,9 +76,12 @@ one scenario of a long one) in parallel, leaving two cores and 4 GB free.
   units and lets the running ones finish; `--kill` stops the tool and every unit it
   started. Killing the shell that started the gates does not stop the tool: its
   units go on as orphans.
-- A unit's inputs are declared in `self_hosting/v2/tools/gates.patlang`. A new
-  suite, runner or fixture directory needs its unit and inputs declared there.
-  See `docs/plans/gates.md` and the `gates` skill.
+- A unit is stale when a file its PatLang programs read changes: each unit's
+  reads are recorded as it runs (`PATLANG_READS`), so a library edit reruns only
+  the units that read it. Units are declared in
+  `self_hosting/v2/tools/gates.patlang`, with as inputs only what PatLang does not
+  read (files Python, Node, git or openssl read). See `docs/plans/gates.md` and
+  the `gates` skill.
 
 Don't edit files a running gate reads. A runtime file is read by the compiler unit,
 so a runtime edit waits for a running gates run to finish.
@@ -175,8 +178,7 @@ so a runtime edit waits for a running gates run to finish.
    (or `both stop, saying`, `both print, before stopping`, `both print the same,
    ending`), from `self_hosting/lib/spec_steps_program.patlang`. A program includes
    a library as `include "{lib}/NAME.patlang"`, and another file by its path from
-   the root as `include "{root}/PATH"`; a `{root}` file goes in the language suites'
-   inputs in `gates.patlang`. Step registrations for the other suites are in
+   the root as `include "{root}/PATH"`. Step registrations for the other suites are in
    `self_hosting/lib/spec_steps_*.patlang`, on the Gherkin runner
    `self_hosting/lib/gherkin.patlang`. A runner lists its feature files with
    `--list`, and takes its scratch paths from `PATLANG_SPEC_OUT` (`spec_out()`).

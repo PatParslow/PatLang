@@ -1,0 +1,190 @@
+# Selftest for the runtime's record of what a program reads (PATLANG_READS),
+# which the gates use to rerun only the units a change can affect
+# (docs/plans/gates.md).
+#
+# Given a program that reads a file, reads part of another, asks whether a
+# third exists and lists a directory,
+# when it runs, interpreted, compiled, and compiled for Linux under WSL, with
+# PATLANG_READS naming a file,
+# then that file gains a line for each, "r", "e" or "l", a tab, and the path
+# in full; the interpreter's own reading of the program is there too; and a
+# program started by it (inheriting the variable) adds its own lines;
+# and when the variable is not set, no record is written.
+
+include "lib/includes.patlang"
+include "lib/gherkin.patlang"
+include "lib/program_run.patlang"
+
+make a function called backslashes takes path returns out
+  let b = bytes_from_str(path)
+  let i = 0
+  while i < bytes_len(b) do
+    if bytes_get(b, i) == 47 then
+      bytes_set(b, i, 92)
+    end
+    let i = i + 1
+  end
+  return bytes_to_str(b)
+end
+
+make a function called lower takes text returns out
+  let b = bytes_from_str(text)
+  let i = 0
+  while i < bytes_len(b) do
+    let c = bytes_get(b, i)
+    if (c >= 65) and (c <= 90) then
+      bytes_set(b, i, c + 32)
+    end
+    let i = i + 1
+  end
+  return bytes_to_str(b)
+end
+
+# Where the first tab is in line, -1 when there is none.
+make a function called tab_at takes line returns at
+  let b = bytes_from_str(line)
+  let i = 0
+  while i < bytes_len(b) do
+    if bytes_get(b, i) == 9 then
+      return i
+    end
+    let i = i + 1
+  end
+  return 0 - 1
+end
+
+# A path in full as WSL names it: D:/x is /mnt/d/x.
+make a function called wsl_path takes full returns out
+  let drive = lower(substr(full, 0, 1))
+  return "/mnt/" + drive + substr(full, 2, str_len(full) - 2)
+end
+
+# program run with PATLANG_READS set to trace (none when trace is ""): whether
+# it exited 0.
+make a function called run_traced takes trace, program, args returns ok
+  let set = ""
+  if trace != "" then
+    let set = "set PATLANG_READS=" + trace + "&& "
+  end
+  let r = exec_measured("cmd", v2_list_concat(["/c", set + backslashes(program)], args))
+  if not r[2] then
+    print(r[0] + r[1])
+  end
+  return r[2]
+end
+
+# The lines of a record, each [kind, path].
+make a function called trace_lines takes trace returns rows
+  let out = []
+  if not file_exists(trace) then
+    return out
+  end
+  let lines = split_lines(read_file(trace))
+  let i = 0
+  while i < list_len(lines) do
+    let line = lines[i]
+    let tab = tab_at(line)
+    if tab > 0 then
+      let out = list_push(out, [substr(line, 0, tab), substr(line, tab + 1, str_len(line) - tab - 1)])
+    end
+    let i = i + 1
+  end
+  return out
+end
+
+make a function called has_row takes rows, kind, path returns yes
+  let i = 0
+  while i < list_len(rows) do
+    if (rows[i][0] == kind) and (lower(rows[i][1]) == lower(path)) then
+      return true
+    end
+    let i = i + 1
+  end
+  return false
+end
+
+let ctx = ctx_new()
+let dir = path_absolute(spec_out() + "/read_trace")
+make_directory(dir + "/listed")
+write_file(dir + "/data.txt", "some text")
+write_file(dir + "/part.bin", "0123456789")
+write_file(dir + "/listed/one.txt", "1")
+let q = chr(34)
+let prog = dir + "/reader.patlang"
+write_file(prog, "let t = read_file(" + q + dir + "/data.txt" + q + ")" + chr(10) + "let p = read_file_bytes(" + q + dir + "/part.bin" + q + ", 2, 3)" + chr(10) + "let e = file_exists(" + q + dir + "/maybe.txt" + q + ")" + chr(10) + "let l = list_dir(" + q + dir + "/listed" + q + ")" + chr(10) + "print(t)" + chr(10))
+
+make a function called expect_reads takes ctx, label, rows, dir returns done
+  expect(ctx, label + ": the file read", has_row(rows, "r", dir + "/data.txt"), true)
+  expect(ctx, label + ": the file read in part", has_row(rows, "r", dir + "/part.bin"), true)
+  expect(ctx, label + ": the file asked after", has_row(rows, "e", dir + "/maybe.txt"), true)
+  expect(ctx, label + ": the directory listed", has_row(rows, "l", dir + "/listed"), true)
+  return true
+end
+
+# interpreted
+let t1 = dir + "/interp.reads"
+remove_file(t1)
+expect(ctx, "interpreted: it runs", run_traced(t1, path_absolute("self_hosting/build/v2_interp.exe"), [prog]), true)
+let rows = trace_lines(t1)
+expect_reads(ctx, "interpreted", rows, dir)
+expect(ctx, "interpreted: the program itself, read by the interpreter", has_row(rows, "r", prog), true)
+let i = 0
+let all_full = list_len(rows) > 0
+while i < list_len(rows) do
+  if substr(rows[i][1], 1, 2) != ":/" then
+    let all_full = false
+  end
+  let i = i + 1
+end
+expect(ctx, "every path in full, with / between its parts", all_full, true)
+
+# compiled
+let exe = dir + "/reader.exe"
+expect(ctx, "it builds", v2_compile([prog, exe])[1], true)
+let t2 = dir + "/compiled.reads"
+remove_file(t2)
+expect(ctx, "compiled: it runs", run_traced(t2, exe, []), true)
+expect_reads(ctx, "compiled", trace_lines(t2), dir)
+
+# a program started by a traced one adds its lines to the same record
+let outer = dir + "/outer.patlang"
+write_file(outer, "let r = exec_measured(" + q + exe + q + ", [])" + chr(10) + "print(r[0])" + chr(10))
+let t3 = dir + "/child.reads"
+remove_file(t3)
+expect(ctx, "a program starting another runs", run_traced(t3, path_absolute("self_hosting/build/v2_interp.exe"), [outer]), true)
+let rows3 = trace_lines(t3)
+expect(ctx, "the started program's reads are in its parent's record", [has_row(rows3, "r", outer), has_row(rows3, "r", dir + "/data.txt")], [true, true])
+
+# not set: nothing written
+let t4 = dir + "/unset.reads"
+remove_file(t4)
+expect(ctx, "unset: it runs", run_traced("", exe, []), true)
+expect(ctx, "unset: no record", file_exists(t4), false)
+
+# as WebAssembly under Node, given a directory's files (--files): the host
+# records the directory and each file it gives
+expect(ctx, "node is there", has_program("node"), true)
+let wasm = dir + "/reader.wasm"
+expect(ctx, "it builds as WebAssembly", v2_compile([prog, wasm, "--wasm"])[1], true)
+let t6 = dir + "/node.reads"
+remove_file(t6)
+expect(ctx, "under Node: it runs", run_traced(t6, "node", [path_absolute("self_hosting/v2/wasm/run_node.mjs"), "--files", dir + "/listed", wasm]), true)
+let rows6 = trace_lines(t6)
+expect(ctx, "under Node: the directory given, and its file", [has_row(rows6, "l", dir + "/listed"), has_row(rows6, "r", dir + "/listed/one.txt")], [true, true])
+
+# compiled for Linux, run under WSL with the variable given there
+expect(ctx, "wsl is there", has_program("wsl"), true)
+let lexe = dir + "/reader_linux"
+# the Linux program reads by WSL's paths
+let lprog = dir + "/lreader.patlang"
+let wdir = wsl_path(dir)
+write_file(lprog, "let t = read_file(" + q + wdir + "/data.txt" + q + ")" + chr(10) + "let e = file_exists(" + q + wdir + "/maybe.txt" + q + ")" + chr(10) + "let l = list_dir(" + q + wdir + "/listed" + q + ")" + chr(10) + "print(t)" + chr(10))
+expect(ctx, "the WSL reader builds for Linux", v2_compile([lprog, lexe, "--linux"])[1], true)
+let t5 = dir + "/linux.reads"
+remove_file(t5)
+let r5 = exec_measured("wsl", ["-d", "Ubuntu-24.04", "-e", "env", "PATLANG_READS=" + wsl_path(t5), wsl_path(lexe)])
+expect(ctx, "Linux: it runs", [r5[2], r5[0]], [true, "some text" + chr(10)])
+let rows5 = trace_lines(t5)
+expect(ctx, "Linux: its reads, by WSL's paths", [has_row(rows5, "r", wdir + "/data.txt"), has_row(rows5, "e", wdir + "/maybe.txt"), has_row(rows5, "l", wdir + "/listed")], [true, true, true])
+
+ctx_report(ctx)

@@ -47,9 +47,37 @@ declares:
 
 A unit's key is the hash of its inputs' contents and its needs' keys. A unit
 that passed is recorded with its key, its time and its peak memory. It is stale
-when its key differs from the recorded one, or it has no pass recorded. A unit
-with no declared run-time inputs is always stale, so a missing declaration costs
-time, never a wrong verdict.
+when its key differs from the recorded one, or it has no pass recorded.
+
+**What a unit read** (2026-11-30). A unit that runs a command runs it with
+`PATLANG_READS` naming a record (`build/gates/reads/UNIT.trace`), and every
+PatLang program it starts, on Windows or under WSL (`WSLENV`), adds a line for
+each file it reads, asks after or lists (spec, `values-and-memory.md`). After
+the run the tool keeps, as `UNIT.manifest`, each path in the repository from the
+record with a fingerprint of it: the file's text, whether it is there, or the
+directory's names. The unit is fresh only while its key matches and every
+fingerprint does, so a change reruns the units that read what changed and no
+others: an edit to one library reruns the units whose programs include it, not
+every suite. Paths under `self_hosting/build` and outside the repository are
+left out; a record with a line the tool cannot read leaves no manifest, and the
+unit runs again. So the declared inputs are only what PatLang does not read:
+the files Python, Node, the browser, git and openssl read (the WASM host, the
+oracles, the showcase's Python twins, the bootstrap tools). The WASM hosts
+(`run_node.mjs`, `run_browser.py`) record each directory and file a `--files`
+gives a program, as the runtime records its own reads. Before this, every suite
+declared `self_hosting/lib` and the packages whole, and any library change reran
+about 900 units (two and a half hours); with it, an edit to `crawl.patlang`
+reruns 4 units, `regex_vm.patlang` 6, `dom.patlang` 21 and `queue.patlang` 25
+(`gherkin.patlang`, which every runner includes, still reruns 924). Recording
+costs about 5% of a compile (0.2 ms a line; most lines are the compiler's own
+artefact cache, which the manifest leaves out).
+
+The records showed units reading each other's state: the queue library's
+directory, and with it every discovery beacon (`signal_discovery`,
+`task_registry`), was `.patlang_queue` in the repository, shared by every unit,
+so a beacon one test wrote was read by another. Each unit now runs with
+`PATLANG_QUEUE_DIR` set to `out/UNIT/queue`, emptied before it runs
+(`lib/queue.patlang`, `q_dir`).
 
 ## Logic and planning
 
