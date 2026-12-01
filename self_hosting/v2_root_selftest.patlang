@@ -1,0 +1,80 @@
+# Selftest: the compiler finds its runtime from its own path (#287, step 1).
+#
+# Given a program in a directory outside the repository's tree,
+# when v2.exe and v2_interp.exe, from self_hosting/build/, are run with that
+# directory as the working directory,
+# then the program builds and runs, printing what it should, and nothing is
+# written under the working directory but the program the build was asked
+# for (the compiler's caches stay under the tree it came from);
+# and given a copy of the compiler in a directory no tree holds,
+# when it is run from the repository's root, it builds there as before (the
+# working directory's runtime), and run from elsewhere it refuses, naming the
+# runtime file it could not read.
+
+include "lib/includes.patlang"
+include "lib/gherkin.patlang"
+include "lib/v2_engines.patlang"
+include "lib/program_run.patlang"
+
+make a function called backslashes takes path returns out
+  let b = bytes_from_str(path)
+  let i = 0
+  while i < bytes_len(b) do
+    if bytes_get(b, i) == 47 then
+      bytes_set(b, i, 92)
+    end
+    let i = i + 1
+  end
+  return bytes_to_str(b)
+end
+
+# program with args, run with dir as the working directory: [what it wrote,
+# whether it exited 0]
+make a function called run_in takes dir, program, args returns r
+  let line = "cd /d " + backslashes(dir) + " && " + backslashes(program) + " " + str_join(args, " ")
+  let m = exec_measured("cmd", ["/c", line])
+  return [m[0] + m[1], m[2]]
+end
+
+make a function called fresh_dir takes path returns out
+  if file_exists(path) then
+    exec_measured("cmd", ["/c", "rmdir /s /q " + backslashes(path)])
+  end
+  make_directory(path)
+  return path
+end
+
+let ctx = ctx_new()
+let root = path_absolute(".")
+let compiler = root + "/self_hosting/build/v2.exe"
+let interp = root + "/self_hosting/build/v2_interp.exe"
+let dir = fresh_dir(path_absolute(spec_out() + "/v2_root"))
+write_file(dir + "/hello.patlang", "print(" + chr(34) + "hello from elsewhere" + chr(34) + ")" + chr(10))
+
+# compiled, from outside the tree
+let b = run_in(dir, compiler, ["hello.patlang", "hello.exe"])
+expect(ctx, "it builds from another directory: " + b[0], b[1], true)
+let r = run_in(dir, dir + "/hello.exe", [])
+expect(ctx, "and the program runs", r, ["hello from elsewhere" + chr(10), true])
+expect(ctx, "no cache is written under the working directory", file_exists(dir + "/self_hosting"), false)
+
+# interpreted, from outside the tree (characterisation: it already finds its root)
+let r = run_in(dir, interp, ["hello.patlang"])
+expect(ctx, "the interpreter runs it from another directory", r, ["hello from elsewhere" + chr(10), true])
+
+# a compiler no tree holds uses the working directory's runtime, as before.
+# spec_out() can be inside the repository (the gates' is), so the copy goes in
+# the system's temporary directory.
+let temp = "" + getenv("TEMP")
+expect(ctx, "the system has a temporary directory (TEMP)", temp != "", true)
+let alone = fresh_dir(path_absolute(temp) + "/patlang_v2_root_" + clock_ms())
+exec_measured("cmd", ["/c", "copy /y " + backslashes(compiler) + " " + backslashes(alone + "/v2.exe") + " >nul"])
+exec_measured("cmd", ["/c", "copy /y " + backslashes(compiler + ".key") + " " + backslashes(alone + "/v2.exe.key") + " >nul"])
+let b = run_in(root, alone + "/v2.exe", [dir + "/hello.patlang", dir + "/hello2.exe"])
+expect(ctx, "a copy elsewhere builds from the repository's root: " + b[0], b[1], true)
+expect(ctx, "and its program runs", run_in(dir, dir + "/hello2.exe", []), ["hello from elsewhere" + chr(10), true])
+let b = run_in(dir, alone + "/v2.exe", ["hello.patlang", "hello3.exe"])
+expect(ctx, "run where no runtime is, it refuses, naming the runtime: " + b[0], [b[1], str_contains(b[0], "self_hosting/v2/runtime/")], [false, true])
+exec_measured("cmd", ["/c", "rmdir /s /q " + backslashes(alone)])
+
+ctx_report(ctx)

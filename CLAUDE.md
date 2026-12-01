@@ -26,8 +26,10 @@ scenario to commit), `gates` (running, stopping and extending the gates) and
 
 ## 1. Commands
 
-Run from the repository root: `v2.exe` reads the runtime from
-`self_hosting/v2/runtime/` relative to the working directory.
+`v2.exe` and `v2_interp.exe` read the runtime, and keep their caches, in the tree
+they sit in: the nearest directory above their own path holding
+`self_hosting/v2/runtime/` (a copy outside any tree uses the working directory's).
+So either works from any directory; the commands below are written from the root.
 
 * First compiler, when there is none:
   `py -3 bootstrap/ir_reader.py bootstrap/v2_compiler.ir self_hosting/build/v2.exe`

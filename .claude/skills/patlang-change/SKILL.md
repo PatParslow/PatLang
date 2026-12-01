@@ -126,11 +126,13 @@ adding a file that breaks it, seeing it fail, and deleting the file.
   print the edited function before building it. A trial that changed nothing
   times the same as the baseline, and reads as "this costs nothing".
 - **A baseline for a runtime change comes from the old sources.** A compiled
-  program reads the runtime from the working directory's
-  `self_hosting/v2/runtime/`, not from the compiler binary: two compilers run in
-  the edited tree build the same runtime. Build the baseline from a checkout of
-  the old sources (the gates snapshot, or a `git worktree`), and check it lacks
-  the change (grep for a new function's name).
+  program gets the runtime from the tree the compiler sits in (the nearest
+  directory above `v2.exe` holding `self_hosting/v2/runtime/`; the working
+  directory's for a copy outside any tree), not from the compiler binary: two
+  compilers in the edited tree build the same runtime. Put the baseline
+  compiler in a checkout of the old sources (a `git worktree`'s
+  `self_hosting/build/`), and check it lacks the change (grep for a new
+  function's name).
 - Before fixing a suspected cost, take it away in a trial and time that: a real
   quadratic can still be no part of a real workload's time.
 - **A scaling check in a test counts `cpu_cycles()`, not `clock_ms()`.** The gates

@@ -44,7 +44,7 @@ self_hosting/build/v2.exe hello.patlang hello.wasm --wasm
 node self_hosting/v2/wasm/run_node.mjs hello.wasm
 ```
 
-Run `v2.exe` from the repository root, where it finds the runtime.
+`v2.exe` finds the runtime in the tree it sits in, so it works from any directory.
 [`TUTORIAL.md`](TUTORIAL.md) walks through the language.
 
 ## What it has

@@ -179,8 +179,9 @@ Prefer early returns (`if cond then return val end`) over deep nesting.
 
 On v2:
 
-- `v2.exe` reads the runtime relative to the working directory: run it from the
-  repository root. The interpreter finds the root from its own path.
+- `v2.exe` and the interpreter read the runtime from the tree they sit in (the
+  nearest directory above their own path holding `self_hosting/v2/runtime/`), so
+  they work from any directory; a copy outside any tree uses the working directory's.
 - `and` and `or` short-circuit on both engines
   (`spec_library/language/logical_operators.feature`): `(i < n) and xs[i] == 0`
   is safe, with no nested `if` needed.
