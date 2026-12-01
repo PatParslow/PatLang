@@ -262,7 +262,7 @@ monitoring and resumability from the start.
 
 - **`status` and `quit` handlers** at the top level, at minimum, and
   `signal_allow(["status", "quit"])` after `signal_claim`: a peer reaches only the
-  handlers the program allows, and only with the run's token (`lib/signals.patlang`).
+  handlers the program allows, and only with the run's token (`packages/signals/signals.patlang`; `self_hosting/lib/signals.patlang` includes it).
 - **The handler answers while the work runs**: the main loop is in
   `budgeted(ms) { ... }` or yields as often. Verify it on a realistic workload with a
   real `signal_query(port, "status", "")` while it is busy.

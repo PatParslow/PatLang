@@ -46,9 +46,11 @@ Current packages:
 | tls     | 0.2.2   | a TLS 1.3 client (RFC 8446), checked against RFC 8448's trace and OpenSSL's server, and its cryptography on modints: ChaCha20-Poly1305 and AES-128-GCM, SHA-256/384, HMAC and HKDF, x25519 and P-256 key shares, RSA and ECDSA checks, X.509 chains to the system's roots (`trust_roots`), and `tls_https_get` for packages; the secret paths (the AEADs, the key schedule, P-256) pass the constant-time check; depends on sha512 and curve25519 (`docs/plans/http-tls.md`, stages 2 to 4) |
 | resolve | 0.2.0   | manifest reader, version constraints, and dependency resolution through `rule_add_to`/`solve_in`, each resolution in a rule store of its own (`docs/plans/package-manager.md`, P1) |
 | file_marshal | 0.1.1 | one owner for the files under a root, reached through port_marshal as `files`: edits to text and flat binaries given by their context, writes if a version, appends, a durable history with undo and revert, and the shift each edit makes so positions can be carried past it; a lazy finder (a fibre yielding each match) and, in the service, `find` with a cursor carried past edits (`docs/plans/file-marshal.md`, steps 1 to 3 of 4); depends on port_marshal |
-| text_structure | 0.1.1 | the structure of a text (sections, paragraphs, sentences), for edits by address through file_marshal; so far Unicode's sentence boundaries (UAX #29, Unicode 18.0), passing all of Unicode's conformance test, from the Unicode data kept in `data/` under the Unicode licence (`docs/plans/text-structure.md`); depends on file_marshal |
+| text_structure | 0.1.2 | the structure of a text (sections, paragraphs, sentences), for edits by address through file_marshal; so far Unicode's sentence boundaries (UAX #29, Unicode 18.0), passing all of Unicode's conformance test, from the Unicode data kept in `data/` under the Unicode licence (`docs/plans/text-structure.md`); depends on file_marshal and dom |
 | installer | 0.3.0 | `pkg install` from package directories, zip archives of them, or https URLs of such archives: candidates verified against the trust store's pins, resolution, a GOAP plan that stages, verifies and installs each package after its dependencies, a commit written down first and finished after a crash, the store's epochs and `trust.lock`; `pkg resolve` (the plan, changing nothing) and `pkg list`; a tick before each piece of work, which `pkg` uses to answer `status` and stop on `quit`; depends on trust, resolve, zip and tls (`docs/plans/package-trust.md`, S5 and S6; `docs/plans/package-manager.md`, P3) |
-| port_marshal | 0.1.1 | one well-known port (9400) for local services: a service on any free port registers a name, and a client asks for the name and is piped through (`docs/plans/port-marshal.md`) |
+| port_marshal | 0.1.2 | one well-known port (9400) for local services: a service on any free port registers a name, and a client asks for the name and is piped through (`docs/plans/port-marshal.md`); depends on signals |
+| signals | 0.1.0 | signals between local programs: claim a port, allow the signals a peer may send, answer them with `when` handlers, each message carrying the run's token; a mailbox driver where there is no TCP (moved from `self_hosting/lib`, #286) |
+| dom     | 0.1.0 | a page as a tree of nodes with a browser DOM's structure, built and queried by tag, id and class, written out as HTML (escaped once, in the writer) and read back through html_scan (moved from `self_hosting/lib`, #286) |
 | trust   | 0.1.0   | trust records (view, genesis, transition, release, withdrawal) and every check of a release against its group's log, with the signature check passed in, and that check in PatLang (`trust_ed25519_verifier`, Ed25519 from curve25519), and the trust store (pins, epochs, shipped pins) and `trust.lock`; depends on sha256 and curve25519 (`docs/plans/package-trust.md`, T1, S1, S2, S3's publishing and S4's verifying against the store) |
 
 deflate and zip take their data as a `bytes` or a list of ints from 0 to 255,
@@ -302,9 +304,10 @@ version (even a properly signed one) arrives only when you ask for it.
 ./packages/tools/build/pkg.exe verify --pins packages/trust.pins packages/zip
 ```
 
-The first install puts port_marshal, file_marshal and text_structure into
-`DIR/packages/`, in that order, each verified where it was staged before
-anything in `DIR/packages/` changes.
+The first install puts text_structure and what it depends on (file_marshal,
+port_marshal, signals and dom) into `DIR/packages/`, each after its own
+dependencies and each verified where it was staged before anything in
+`DIR/packages/` changes.
 
 ### Publishing: signing your own package
 
@@ -375,10 +378,12 @@ announced as `pkg` (`--name NAME` for another) so `signal_discover_one`
 finds it; `--progress FILE` also writes each of those steps to FILE as it
 starts.
 
-Two packages include libraries of the repository outside `packages/`
-(port_marshal `self_hosting/lib/signals.patlang`, text_structure
-`self_hosting/lib/dom.patlang`), so they work installed only where that
-directory is found beside the project's `packages/`.
+A package includes only its own files and its siblings' (`../NAME/...`, each
+with a `depends` line), never a path that leaves `packages/`: installed in a
+project, `../../` names nothing there. `verify_manifest` reports such an
+include as `LEAVES` (#286). The standard libraries move into packages as
+packages need them: `signals` and `dom` were the first, and their old paths
+in `self_hosting/lib/` now include the package's copy.
 
 The records' checks are in `packages/trust` (with Ed25519 written in
 PatLang, in `packages/curve25519`), and

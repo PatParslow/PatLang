@@ -128,7 +128,7 @@ project `CLAUDE.md` §6 for the canonical statement -- summarized here):
   and produces the right output eventually" and "it can be checked on and
   safely interrupted" are different claims -- never conflate them in a
   summary.
-- `self_hosting/lib/signals.patlang` is the primitive layer;
+- `packages/signals/signals.patlang` (also reached as `self_hosting/lib/signals.patlang`) is the primitive layer;
   `self_hosting/lib/build_progress.patlang` is the reference example of
   this whole pattern applied to a real long build.
 
@@ -195,7 +195,7 @@ On v2:
 - A `match` default is `case _ then`, not `else`.
 - Rules live in stores (`logic_store_new`, `rule_add_to`, `solve_in`); `rule` and
   `solve` use the default store. `set_var` and the other globals are gone.
-- `signal_claim` and the rest come from `include`-ing `self_hosting/lib/signals.patlang`.
+- `signal_claim` and the rest come from `include`-ing `packages/signals/signals.patlang` (a package's `../signals/signals.patlang`, with `depends signals`), or `self_hosting/lib/signals.patlang`, which includes it.
 
 On the old compiler (`patc1.exe`, kept for reference):
 

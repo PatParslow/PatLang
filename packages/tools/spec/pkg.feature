@@ -35,6 +35,10 @@ Feature: pkg, the package tool: resolve, install, list and verify, watched while
     And pkg verifies the installed zip
     Then it prints a refusal naming zip.patlang, exiting 1
 
+  Scenario: the repository's text_structure, installed with its shipped pins, is included where it is installed
+    When pkg installs text_structure from the repository's packages, with a profile of its own and the shipped pins
+    Then it exits 0, and a program in the project including packages/text_structure/goals.patlang runs, printing "included"
+
   Scenario: a status query answers while pkg fetches, and quit is answered
     Given an https source on this machine whose server takes the connection and says nothing until told
     When pkg starts installing zip from it, announced under a name of its own, writing its progress to a file
