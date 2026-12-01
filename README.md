@@ -17,13 +17,49 @@ turned out to be wrong.
 
 ## Requirements
 
-- Windows on x64.
-- Python 3, to build the first compiler from its IR (once).
+- Windows or Linux, on x64.
+- Git.
+- To build the tools rather than download them: Python 3 on Windows; Python 3
+  and Node.js on Linux.
 - Optional: Node.js, to run WebAssembly builds outside a browser.
+
+## Installing
+
+`install.ps1` (Windows) and `install.sh` (Linux and WSL) clone a release's tag
+and get the compiler and the interpreter for it. Download the script and read it
+first:
+
+```bash
+powershell -ExecutionPolicy Bypass -File install.ps1 [-Path]   # Windows
+sh install.sh [--path]                                          # Linux
+```
+
+With no version given, they install the newest release. A clone's own script
+takes over when it differs from the one you ran, so each release installs
+with its own script. The tools come from one of these routes:
+
+- **download**: the release's binaries, each checked against its
+  `SHA256SUMS`;
+- **compile**: built from the clone, starting from the compiler's IR, which
+  takes 10 to 20 minutes;
+- **check**: both, and the downloaded binaries must be byte for byte the ones
+  the tagged source builds;
+- **auto**: download when the release has binaries, otherwise compile. This is
+  the default.
+
+Releases from v2.2.0 on carry binaries for Windows and Linux on x64 on GitHub.
+The university GitLab's copy of the project is internal: to clone or download
+from it (`-Remote csgitlab`, `--remote csgitlab`), you need to sign in there.
+
+`-Path`/`--path` puts a `patlang` command on your PATH:
+`patlang run FILE [ARGS]` interprets a program, and
+`patlang build FILE OUT [FLAGS]` compiles one. Each script's header lists its
+options. The gates run both scripts on a local release (`install_windows`,
+`install_linux`, `tools/test_install.sh`).
 
 ## Quick start
 
-From the repository root:
+From the repository root, without the install script:
 
 ```bash
 py -3 bootstrap/ir_reader.py bootstrap/v2_compiler.ir self_hosting/build/v2.exe

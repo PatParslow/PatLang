@@ -211,6 +211,17 @@ finished.
   still stale. On 2026-11-29 Windows Defender quarantined `v2.exe` mid-run
   and 354 units each failed "could not start".
 - **`tools/edit_files.py`** has its tests as the `edit_tool` unit.
+- **The install scripts** (2026-12-01, #287): `install_windows` and
+  `install_linux` run `tools/test_install.sh` on `install.ps1` and, under WSL,
+  `install.sh`. The remote is a bare repository holding the working tree's
+  tracked files (`git stash create`) under three tags, and the release is the
+  gated binaries with a `SHA256SUMS`; `compiler_linux` builds the Linux
+  compiler it holds. The unit checks three things: an older copy of the script
+  runs the clone's own and installs the newest tag by download; a changed byte
+  stops the install; and the check route builds the tag's tools to the
+  release's bytes. The scripts run with no `PATLANG_READS`, so a unit's
+  inputs are its declared files and the builds it needs. Each takes about 15
+  minutes.
 - **Live TLS cases** (2026-11-24): `pkg_tls/server` and `pkg_installer/sources`
   (its https scenario) build a client as a Linux program and run it under WSL
   (Ubuntu-24.04) beside `openssl s_server`, on that system's loopback: this
