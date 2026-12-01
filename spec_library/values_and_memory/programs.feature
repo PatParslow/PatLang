@@ -96,6 +96,11 @@ Feature: what functions, commands and includes give (spec 1.13)
     When the program runs
     Then it prints from the system, and the cmd.exe in the directory does not run
 
+  Scenario: file_make_executable lets a file be run by its path
+    Given a directory, on Linux one of Linux's own, and a script the program writes in it
+    When file_make_executable is given a path with no file, then the script
+    Then it gives false, then true, and the script runs
+
   Scenario: dir_files gives a directory's files with their sizes and when each was written
     Given a directory with a four-byte file written first, a seven-byte file written 50 ms later, and a subdirectory
     When dir_files reads it, and a path with no directory at it

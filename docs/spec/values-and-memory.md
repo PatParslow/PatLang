@@ -490,6 +490,11 @@ the ends. An interval prints as `[lo,hi]` and stays an interval when its ends ar
 - `read_file` reads every byte of a file, whatever its size, and gives `""` for one it cannot
   open or read; a file cut short while it is read gives the bytes there were. `write_file` and
   `write_file_bytes` give `true` only when every byte was written and the file closed.
+  A file written on Linux has no execute bit (mode 0644 less the umask):
+  `file_make_executable(path)` adds one wherever the file has a read bit, as `chmod +x`
+  does, and gives whether the file is there and its mode was set. Windows keeps no execute
+  bit, so there it gives whether the file is there. The compiler's Linux linker calls it on
+  what it writes, so a compiler running on Linux makes programs that run.
   `append_file(path, text)` and `append_file_bytes(path, data)` add to the end of a file,
   making it and the directories above it when they are not there, with the same answer. Each
   call's bytes go to the end however other threads or programs append to the file
