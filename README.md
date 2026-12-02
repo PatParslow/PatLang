@@ -57,6 +57,16 @@ from it (`-Remote csgitlab`, `--remote csgitlab`), you need to sign in there.
 options. The gates run both scripts on a local release (`install_windows`,
 `install_linux`, `tools/test_install.sh`).
 
+A release's binaries are attached by `bash tools/release.sh TAG`, run on
+Windows with the tag checked out and pushed to both remotes. It attaches
+nothing unless every check passes: the tracked files are the tag's, the gates
+have nothing left to run, and the gated compiler rebuilds all four tools,
+itself included, to the bytes it would attach. `--dry-run` runs the checks and
+writes the files and `SHA256SUMS` to `self_hosting/build/release/TAG`. Windows
+Defender has once flagged a compiler build as malware (a false positive from
+its machine-learning model), so submit `v2.exe` to Microsoft's analysis before
+announcing a release.
+
 ## Quick start
 
 From the repository root, without the install script:
