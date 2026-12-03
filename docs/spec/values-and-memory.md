@@ -136,6 +136,12 @@ any event is (`emit`, `when`), with nothing specific to operators.
   it gave `unit` without a word; `to_int` gives a whole float's int (1.11). The compiler
   warns of an index that is certainly not an int or a modint (1.13). (The string cursor's functions and `char_code` take
   an int, by contract.)
+- **What a read costs:** compiled, `v[i]`, `list_get`, `vec_get` and `bytes_get` of an
+  int index in range read the element where they are, with no call: about what an int
+  addition costs, and a counted element's reference besides. Anything else (another
+  index, past an end, a vec or bytes while a second thread exists) is the runtime's
+  function, as before. (Each read was a call of 55 to 140 cycles until 2026-12-03;
+  `vi_index_cost`.)
 
 - **bytes** (class 18) is a buffer of bytes, one byte of memory each, where a list of
   ints holds a 16-byte value for each. `bytes_new(n)` is `n` zero bytes; `bytes_len`,

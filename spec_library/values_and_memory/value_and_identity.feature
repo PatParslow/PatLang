@@ -71,6 +71,11 @@ Feature: values and objects with identity (spec 1.5)
     When each is read
     Then b[i] is the byte, unit wherever a list's index would give unit, and list_len is how many bytes it holds
 
+  Scenario: reading an element costs about what an int addition does
+    Given loops adding up 2000 elements read by xs[k], list_get, vec_get and bytes_get, and one adding up k itself
+    When each runs five times after a warm-up
+    Then the best run of each read takes no more than four times the best run adding up k
+
   Scenario: bytes is a buffer of bytes with identity
     Given a bytes made, set, pushed to through a second holder, extended, sliced, compared, turned into text and lists and back, written to a file and read back, and pushed to a million times
     When each is read

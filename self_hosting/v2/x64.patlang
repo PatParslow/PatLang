@@ -557,6 +557,85 @@ make a function called xv_modint_word_rot takes b, name, d, a, c, n, done return
   return true
 end
 
+# v[i] (index_get), list_get, vec_get and bytes_get, the runtime's (a
+# program's own function of one of these names is renamed, lw_shadowing), for
+# an int index in range, inline: a list's element with a reference of its own
+# (mem_load_value's read), a vec's from its list, a bytes's byte as an int. A
+# vec or a bytes is read so only while no second thread exists (the flag at
+# 4608 of the runtime state that their cell reads test first, cells.patlang):
+# with one thread nothing can write it during the read. Anything else (another
+# class, an index not an int or out of range, a second thread) falls through
+# to the call that follows, which gives unit or stops the program as before.
+# (Each was a call, 55 to 140 cycles an element, until 2026-12-03.)
+make a function called xv_read_inline takes b, name, d, a, i, n, done returns ok
+  let call = ".rd_call_" + n
+  let lists = (name == "index_get") or (name == "list_get")
+  let vecs = (name == "index_get") or (name == "vec_get")
+  let bytes = (name == "index_get") or (name == "bytes_get")
+  xv_line(b, "mov rax, " + xv_t(i))
+  xv_line(b, "cmp rax, 2")
+  xv_line(b, "jne " + call)
+  xv_line(b, "mov rdx, " + xv_d(i))
+  xv_line(b, "mov rax, " + xv_t(a))
+  xv_line(b, "mov rcx, " + xv_d(a))
+  if lists then
+    xv_line(b, "mov r8, 4294967305")
+    xv_line(b, "cmp rax, r8")
+    xv_line(b, "je .rd_list_" + n)
+  end
+  if vecs then
+    xv_line(b, "mov r8, 4294967308")
+    xv_line(b, "cmp rax, r8")
+    xv_line(b, "je .rd_vec_" + n)
+  end
+  if bytes then
+    xv_line(b, "mov r8, 4294967314")
+    xv_line(b, "cmp rax, r8")
+    xv_line(b, "je .rd_bytes_" + n)
+  end
+  xv_line(b, "jmp " + call)
+  if vecs then
+    sb_push(b, ".rd_vec_" + n + ":" + xv_nl())
+    xv_line(b, "lea r8, [rel v2_runtime_state]")
+    xv_line(b, "mov r8, [r8+4608]")
+    xv_line(b, "test r8, r8")
+    xv_line(b, "jne " + call)
+    # the vec's list (its value at 16: the type word, then the block)
+    xv_line(b, "mov rcx, [rcx+24]")
+  end
+  if lists or vecs then
+    sb_push(b, ".rd_list_" + n + ":" + xv_nl())
+    # unsigned, so a negative index is out of range too
+    xv_line(b, "mov r9, [rcx+16]")
+    xv_line(b, "cmp rdx, r9")
+    xv_line(b, "jae " + call)
+    xv_line(b, "shl rdx, 4")
+    xv_line(b, "add rcx, rdx")
+    xv_line(b, "mov rax, [rcx+32]")
+    xv_line(b, "mov " + xv_t(d) + ", rax")
+    xv_line(b, "mov rax, [rcx+40]")
+    xv_line(b, "mov " + xv_d(d) + ", rax")
+    xv_count(b, "rt_retain", d, "rd" + n)
+    xv_line(b, "jmp " + done)
+  end
+  if bytes then
+    sb_push(b, ".rd_bytes_" + n + ":" + xv_nl())
+    xv_line(b, "lea r8, [rel v2_runtime_state]")
+    xv_line(b, "mov r8, [r8+4608]")
+    xv_line(b, "test r8, r8")
+    xv_line(b, "jne " + call)
+    xv_line(b, "mov r9, [rcx+16]")
+    xv_line(b, "cmp rdx, r9")
+    xv_line(b, "jae " + call)
+    xv_line(b, "mov rcx, [rcx+32]")
+    xv_line(b, "movzx rax, byte [rcx+16+rdx]")
+    xv_store_int(b, d)
+    xv_line(b, "jmp " + done)
+  end
+  sb_push(b, call + ":" + xv_nl())
+  return true
+end
+
 # a op b for two floats (class 3, the data word the IEEE bits): + - * / with
 # SSE, and the comparisons with ucomisd, where a NaN sets the parity flag and
 # compares unordered (spec 1.3: not less, not greater, equal to nothing). Not
@@ -2016,6 +2095,11 @@ make a function called xv_fn_asm takes func, facts returns asm
         xv_modint_word_rot(b, ins[2], ins[1], ins[3][0], ins[3][1], i, rot_done)
         xv_call(b, ins[2], ins[3], ins[1])
         sb_push(b, rot_done + ":" + xv_nl())
+      elif ((ins[2] == "index_get") or (ins[2] == "list_get") or (ins[2] == "vec_get") or (ins[2] == "bytes_get")) and (list_len(ins[3]) == 2) then
+        let rd_done = ".rd_done_" + i
+        xv_read_inline(b, ins[2], ins[1], ins[3][0], ins[3][1], i, rd_done)
+        xv_call(b, ins[2], ins[3], ins[1])
+        sb_push(b, rd_done + ":" + xv_nl())
       else
         xv_call(b, ins[2], ins[3], ins[1])
       end
