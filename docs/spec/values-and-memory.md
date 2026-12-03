@@ -70,6 +70,11 @@ products of their parts fit a machine word, so it is word arithmetic and one
 gcd on words. Before 2026-11-24 each went through the operators' general
 dispatch and a list per gcd step, at four to five times that (#285).
 
+A bigint literal is made once: compiled, the first evaluation keeps the value
+it makes, and the interpreter makes it when it reads the function, so each
+evaluation costs about what copying a variable holding it does. Each was made
+from its digits, about 8,900 cycles, until 2026-12-03 (`vi_bigint_literal_cost`).
+
 ### 1.4 Operators are methods, and raise ordinary events
 
 An operator is a method of its left operand's class: `3 + 5` sends `+` to
@@ -735,7 +740,12 @@ byte into a field or a field element's low byte out of it.
   the shifts and rotations, which were calls of about 1,000 and 660 cycles before). An
   integer operand beside one, a bigint included, costs
   about what an int operand does: its low k bits are taken from its digits. (A bigint took
-  the general path until 2026-11-24, at about 200 times the cost.)
+  the general path until 2026-11-24, at about 200 times the cost.) `mod_make(x, n)` with n
+  the bigint 2^63 or 2^64 takes the word path as an int n does, and `mod_modulus` of such a
+  modint gives a bigint made once; until 2026-12-03 these cost about 20,000 and 25,000
+  cycles. Ordering a bigint beside an int or a bigint costs about what `int_cmp` does
+  (a bigint beside an int is ordered by its sign, being outside the int range); it went
+  through the general ordering, about 6,000 cycles.
 
 ### 1.15 Worlds
 

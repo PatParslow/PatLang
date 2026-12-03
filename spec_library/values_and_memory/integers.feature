@@ -45,3 +45,8 @@ Feature: an integer is an int exactly when it fits in 64 bits (spec 1.3)
     Given 1/3 and 2/7, and 2147483659/3, whose part past 2^31 takes the general path
     When each of +, -, *, / and < is done 20000 times on 1/3 and 2/7, and on 2147483659/3 and 2/7
     Then each on the small parts costs at most a quarter of the same, the loop around it not counted, on the large part
+
+  Scenario: a bigint literal is made once
+    Given a loop evaluating 18446744073709551616 20000 times, and one copying a variable holding it
+    When each runs five times after a warm-up, and the literal is used in arithmetic
+    Then the best literal run takes no more than four times the best copying run, and the literal is the number it says

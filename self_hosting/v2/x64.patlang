@@ -636,6 +636,59 @@ make a function called xv_read_inline takes b, name, d, a, i, n, done returns ok
   return true
 end
 
+# Whether instruction i, a call of int_from_text, takes the string constant
+# the instruction before it makes: a bigint literal, as lw_num lowers one.
+make a function called xv_literal_text takes instrs, i returns yes
+  let ins = instrs[i]
+  if (list_len(ins[3]) != 1) or (i == 0) then
+    return false
+  end
+  let prev = instrs[i - 1]
+  return (prev[0] == "const") and (prev[2] == "str") and (prev[1] == ins[3][0])
+end
+
+# A bigint literal made once (spec 1.3): a cell in the function's data,
+# [ready, type word, data word, claims]. Once ready is 2 the literal is the
+# cell's value, with a reference of its own. Otherwise the first evaluation to
+# claim the cell (lock xadd on claims gives it 0) makes the value, keeps a
+# reference in the cell for ever, writes the value and then ready (x86 keeps
+# stores in order, so a reader seeing ready sees the value); any other
+# evaluation before then makes a value of its own by the call that follows.
+# Nothing waits. (Each evaluation made it from its digits, about 8,900 cycles,
+# until 2026-12-03.)
+make a function called xv_bigint_literal takes b, data, cell, d, args, n, done returns ok
+  let made = ".big_make_" + n
+  let plain = ".big_plain_" + n
+  sb_push(data, "align 8" + xv_nl() + cell + ":" + xv_nl() + "    dq 0, 0, 0, 0" + xv_nl())
+  xv_line(b, "lea r8, [rel " + cell + "]")
+  xv_line(b, "mov rax, [r8]")
+  xv_line(b, "cmp rax, 2")
+  xv_line(b, "jne " + made)
+  xv_line(b, "mov rax, [r8+8]")
+  xv_line(b, "mov " + xv_t(d) + ", rax")
+  xv_line(b, "mov rax, [r8+16]")
+  xv_line(b, "mov " + xv_d(d) + ", rax")
+  xv_count(b, "rt_retain", d, "bg" + n)
+  xv_line(b, "jmp " + done)
+  sb_push(b, made + ":" + xv_nl())
+  xv_line(b, "mov rax, 1")
+  xv_line(b, "lock xadd [r8+24], rax")
+  xv_line(b, "test rax, rax")
+  xv_line(b, "jne " + plain)
+  xv_call(b, "int_from_text", args, d)
+  xv_count(b, "rt_retain", d, "bgk" + n)
+  xv_line(b, "lea r8, [rel " + cell + "]")
+  xv_line(b, "mov rax, " + xv_t(d))
+  xv_line(b, "mov [r8+8], rax")
+  xv_line(b, "mov rax, " + xv_d(d))
+  xv_line(b, "mov [r8+16], rax")
+  xv_line(b, "mov rax, 2")
+  xv_line(b, "mov [r8], rax")
+  xv_line(b, "jmp " + done)
+  sb_push(b, plain + ":" + xv_nl())
+  return true
+end
+
 # a op b for two floats (class 3, the data word the IEEE bits): + - * / with
 # SSE, and the comparisons with ucomisd, where a NaN sets the parity flag and
 # compares unordered (spec 1.3: not less, not greater, equal to nothing). Not
@@ -2095,6 +2148,11 @@ make a function called xv_fn_asm takes func, facts returns asm
         xv_modint_word_rot(b, ins[2], ins[1], ins[3][0], ins[3][1], i, rot_done)
         xv_call(b, ins[2], ins[3], ins[1])
         sb_push(b, rot_done + ":" + xv_nl())
+      elif (ins[2] == "int_from_text") and xv_literal_text(instrs, i) then
+        let big_done = ".big_done_" + i
+        xv_bigint_literal(b, data, sym + "_big" + i, ins[1], ins[3], i, big_done)
+        xv_call(b, ins[2], ins[3], ins[1])
+        sb_push(b, big_done + ":" + xv_nl())
       elif ((ins[2] == "index_get") or (ins[2] == "list_get") or (ins[2] == "vec_get") or (ins[2] == "bytes_get")) and (list_len(ins[3]) == 2) then
         let rd_done = ".rd_done_" + i
         xv_read_inline(b, ins[2], ins[1], ins[3][0], ins[3][1], i, rd_done)
