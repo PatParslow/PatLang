@@ -146,7 +146,11 @@ any event is (`emit`, `when`), with nothing specific to operators.
   addition costs, and a counted element's reference besides. Anything else (another
   index, past an end, a vec or bytes while a second thread exists) is the runtime's
   function, as before. (Each read was a call of 55 to 140 cycles until 2026-12-03;
-  `vi_index_cost`.)
+  `vi_index_cost`.) Likewise `vec_set(v, i, x)` of an int index in range and
+  `vec_push(v, x)` with room in the vec's list write in place, with no call, while no
+  second thread exists and the vec alone holds its list: a list taken from the vec
+  first (`vec_to_list`) keeps what it held, the write copying it as before. (`vec_set`
+  was a call of about 460 cycles; `vi_vec_write_cost`.)
 
 - **bytes** (class 18) is a buffer of bytes, one byte of memory each, where a list of
   ints holds a 16-byte value for each. `bytes_new(n)` is `n` zero bytes; `bytes_len`,

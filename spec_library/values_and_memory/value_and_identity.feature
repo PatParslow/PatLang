@@ -76,6 +76,11 @@ Feature: values and objects with identity (spec 1.5)
     When each runs five times after a warm-up
     Then the best run of each read takes no more than four times the best run adding up k
 
+  Scenario: writing a vec's element costs a few int additions
+    Given a loop of 2000 vec_set calls, one adding up k, and a vec written after a list was taken from it
+    When each loop runs five times after a warm-up, and the vec and the list are read
+    Then the best vec_set run takes no more than eight times the best run adding up k, and the list keeps what it held
+
   Scenario: bytes is a buffer of bytes with identity
     Given a bytes made, set, pushed to through a second holder, extended, sliced, compared, turned into text and lists and back, written to a file and read back, and pushed to a million times
     When each is read

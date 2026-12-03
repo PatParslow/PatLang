@@ -689,6 +689,79 @@ make a function called xv_bigint_literal takes b, data, cell, d, args, n, done r
   return true
 end
 
+# vec_set(v, i, x) and vec_push(v, x), the runtime's, inline when no second
+# thread exists (as xv_read_inline reads), the vec's list is held by the vec
+# alone (its count 1, so it changes in place, as the runtime's list_set and
+# list_push change it), and for vec_set i is an int in range, for vec_push
+# the list has room. x is stored with a reference of its own; vec_set's old
+# element is released through the result slot d, which then gets v with a
+# reference of its own, as the call gives. d is none of the arguments' slots
+# (the caller checks). Anything else falls through to the call that follows.
+# (Each was a call, about 460 cycles a vec_set, until 2026-12-03.)
+make a function called xv_write_inline takes b, name, d, args, n, done returns ok
+  let call = ".wr_call_" + n
+  let v = args[0]
+  let x = args[list_len(args) - 1]
+  xv_line(b, "mov rax, " + xv_t(v))
+  xv_line(b, "mov r8, 4294967308")
+  xv_line(b, "cmp rax, r8")
+  xv_line(b, "jne " + call)
+  xv_line(b, "lea r8, [rel v2_runtime_state]")
+  xv_line(b, "mov r8, [r8+4608]")
+  xv_line(b, "test r8, r8")
+  xv_line(b, "jne " + call)
+  xv_line(b, "mov rcx, " + xv_d(v))
+  # the vec's list's block, held by the vec alone
+  xv_line(b, "mov r9, [rcx+24]")
+  xv_line(b, "mov rax, [r9]")
+  xv_line(b, "cmp rax, 1")
+  xv_line(b, "jne " + call)
+  if name == "vec_set" then
+    let i = args[1]
+    xv_line(b, "mov rax, " + xv_t(i))
+    xv_line(b, "cmp rax, 2")
+    xv_line(b, "jne " + call)
+    xv_line(b, "mov rdx, " + xv_d(i))
+    # unsigned, so a negative index is out of range too
+    xv_line(b, "mov rax, [r9+16]")
+    xv_line(b, "cmp rdx, rax")
+    xv_line(b, "jae " + call)
+  else
+    xv_line(b, "mov rdx, [r9+16]")
+    xv_line(b, "mov rax, [r9+24]")
+    xv_line(b, "cmp rdx, rax")
+    xv_line(b, "jae " + call)
+    xv_line(b, "mov rax, rdx")
+    xv_line(b, "add rax, 1")
+    xv_line(b, "mov [r9+16], rax")
+  end
+  xv_line(b, "shl rdx, 4")
+  xv_line(b, "add r9, rdx")
+  if name == "vec_set" then
+    # the old element, to be released once x is in
+    xv_line(b, "mov rax, [r9+32]")
+    xv_line(b, "mov " + xv_t(d) + ", rax")
+    xv_line(b, "mov rax, [r9+40]")
+    xv_line(b, "mov " + xv_d(d) + ", rax")
+  end
+  xv_line(b, "mov rax, " + xv_t(x))
+  xv_line(b, "mov [r9+32], rax")
+  xv_line(b, "mov rax, " + xv_d(x))
+  xv_line(b, "mov [r9+40], rax")
+  xv_count(b, "rt_retain", x, "wx" + n)
+  if name == "vec_set" then
+    xv_count(b, "rt_release", d, "wo" + n)
+  end
+  xv_line(b, "mov rax, " + xv_t(v))
+  xv_line(b, "mov " + xv_t(d) + ", rax")
+  xv_line(b, "mov rax, " + xv_d(v))
+  xv_line(b, "mov " + xv_d(d) + ", rax")
+  xv_count(b, "rt_retain", d, "wv" + n)
+  xv_line(b, "jmp " + done)
+  sb_push(b, call + ":" + xv_nl())
+  return true
+end
+
 # a op b for two floats (class 3, the data word the IEEE bits): + - * / with
 # SSE, and the comparisons with ucomisd, where a NaN sets the parity flag and
 # compares unordered (spec 1.3: not less, not greater, equal to nothing). Not
@@ -2153,6 +2226,11 @@ make a function called xv_fn_asm takes func, facts returns asm
         xv_bigint_literal(b, data, sym + "_big" + i, ins[1], ins[3], i, big_done)
         xv_call(b, ins[2], ins[3], ins[1])
         sb_push(b, big_done + ":" + xv_nl())
+      elif (((ins[2] == "vec_set") and (list_len(ins[3]) == 3)) or ((ins[2] == "vec_push") and (list_len(ins[3]) == 2))) and (not v2_contains(ins[3], ins[1])) then
+        let wr_done = ".wr_done_" + i
+        xv_write_inline(b, ins[2], ins[1], ins[3], i, wr_done)
+        xv_call(b, ins[2], ins[3], ins[1])
+        sb_push(b, wr_done + ":" + xv_nl())
       elif ((ins[2] == "index_get") or (ins[2] == "list_get") or (ins[2] == "vec_get") or (ins[2] == "bytes_get")) and (list_len(ins[3]) == 2) then
         let rd_done = ".rd_done_" + i
         xv_read_inline(b, ins[2], ins[1], ins[3][0], ins[3][1], i, rd_done)

@@ -25,26 +25,26 @@
 # ["eol"], ["wordb", negate]. A class item is ["range", lo, hi] or
 # ["kind", letter] for \d \D \w \W \s \S.
 
+# The text's character codes, read by codes[i] and measured by list_len: an
+# ASCII text's bytes, each its character's code, or the list of codes
+# str_intern makes of any other (spec 1.10). (A code a character, pushed onto
+# a vec by sc_code, cost about 640 cycles a character.)
 make a function called rx_codes takes s returns codes
   let h = str_intern(s)
-  let n = sc_len(h)
-  let codes = vec_new()
-  let i = 0
-  while i < n do
-    vec_push(codes, sc_code(h, i))
-    let i = i + 1
+  if type_of(h) == "list" then
+    return h
   end
-  return codes
+  return bytes_from_str(s)
 end
 
 # The parser's state: [codes, pos, errors], pos and errors changed in place.
 make a function called rx_peek takes ps returns c
   let pos = vec_get(ps, 1)
   let codes = vec_get(ps, 0)
-  if pos >= vec_len(codes) then
+  if pos >= list_len(codes) then
     return 0 - 1
   end
-  return vec_get(codes, pos)
+  return codes[pos]
 end
 
 make a function called rx_advance takes ps returns done
@@ -268,7 +268,7 @@ make a function called rx_parse_class takes ps returns node
         let hi = lo
         let codes = vec_get(ps, 0)
         let at = vec_get(ps, 1)
-        if (rx_peek(ps) == 45) and (at + 1 < vec_len(codes)) and (vec_get(codes, at + 1) != 93) then
+        if (rx_peek(ps) == 45) and (at + 1 < list_len(codes)) and (codes[at + 1] != 93) then
           rx_advance(ps)
           let hi = rx_peek(ps)
           rx_advance(ps)
@@ -287,8 +287,33 @@ end
 
 # ---- compiling: a tree to instructions ----
 #
-# ["char", c], ["any"], ["class", negate, items], ["split", a, b] (a first),
-# ["jmp", a], ["match"], ["bol"], ["eol"], ["wordb", negate].
+# Each instruction is a list whose first element is its opcode, an int (the
+# opcodes were their names, and the VM compared text at every step):
+#   [0, c]                  char c
+#   [1]                     any character but a newline
+#   [2, negate, items]      a class
+#   [3, a, b]               split: a first, then b
+#   [4, a]                  jump to a
+#   [5]                     match
+#   [6]  [7]                the text's start, its end
+#   [8, negate]             a word boundary (negate: not one)
+
+# A leaf of the tree as its instruction.
+make a function called rx_leaf takes node returns ins
+  let kind = node[0]
+  if kind == "char" then
+    return [0, node[1]]
+  elif kind == "any" then
+    return [1]
+  elif kind == "class" then
+    return [2, node[1], node[2]]
+  elif kind == "bol" then
+    return [6]
+  elif kind == "eol" then
+    return [7]
+  end
+  return [8, node[1]]
+end
 
 make a function called rx_emit takes prog, node returns done
   let kind = node[0]
@@ -306,11 +331,11 @@ make a function called rx_emit takes prog, node returns done
     while i < n do
       if i < n - 1 then
         let at = vec_len(prog)
-        vec_push(prog, ["split", 0, 0])
+        vec_push(prog, [3, 0, 0])
         rx_emit(prog, node[1][i])
         let jumps = list_push(jumps, vec_len(prog))
-        vec_push(prog, ["jmp", 0])
-        vec_set(prog, at, ["split", at + 1, vec_len(prog)])
+        vec_push(prog, [4, 0])
+        vec_set(prog, at, [3, at + 1, vec_len(prog)])
       else
         rx_emit(prog, node[1][i])
       end
@@ -318,13 +343,13 @@ make a function called rx_emit takes prog, node returns done
     end
     let j = 0
     while j < list_len(jumps) do
-      vec_set(prog, jumps[j], ["jmp", vec_len(prog)])
+      vec_set(prog, jumps[j], [4, vec_len(prog)])
       let j = j + 1
     end
   elif kind == "rep" then
     rx_emit_repeat(prog, node[1], node[2], node[3], node[4])
   else
-    vec_push(prog, node)
+    vec_push(prog, rx_leaf(node))
   end
   return true
 end
@@ -338,14 +363,14 @@ make a function called rx_emit_repeat takes prog, body, lo, hi, greedy returns d
   if hi < 0 then
     # L: split body, out; body; jmp L; out:
     let top = vec_len(prog)
-    vec_push(prog, ["split", 0, 0])
+    vec_push(prog, [3, 0, 0])
     rx_emit(prog, body)
-    vec_push(prog, ["jmp", top])
+    vec_push(prog, [4, top])
     let out = vec_len(prog)
     if greedy then
-      vec_set(prog, top, ["split", top + 1, out])
+      vec_set(prog, top, [3, top + 1, out])
     else
-      vec_set(prog, top, ["split", out, top + 1])
+      vec_set(prog, top, [3, out, top + 1])
     end
     return true
   end
@@ -354,7 +379,7 @@ make a function called rx_emit_repeat takes prog, body, lo, hi, greedy returns d
   let k = lo
   while k < hi do
     let splits = list_push(splits, vec_len(prog))
-    vec_push(prog, ["split", 0, 0])
+    vec_push(prog, [3, 0, 0])
     rx_emit(prog, body)
     let k = k + 1
   end
@@ -362,9 +387,9 @@ make a function called rx_emit_repeat takes prog, body, lo, hi, greedy returns d
   let s = 0
   while s < list_len(splits) do
     if greedy then
-      vec_set(prog, splits[s], ["split", splits[s] + 1, out])
+      vec_set(prog, splits[s], [3, splits[s] + 1, out])
     else
-      vec_set(prog, splits[s], ["split", out, splits[s] + 1])
+      vec_set(prog, splits[s], [3, out, splits[s] + 1])
     end
     let s = s + 1
   end
@@ -387,7 +412,7 @@ make a function called regex_compile takes pattern returns result
   end
   let prog = vec_new()
   rx_emit(prog, tree)
-  vec_push(prog, ["match"])
+  vec_push(prog, [5])
   return [true, vec_to_list(prog)]
 end
 
@@ -434,6 +459,79 @@ make a function called rx_class_holds takes ins, c returns yes
   return hit != ins[1]
 end
 
+# Whether the instruction ins, a char, any or class, takes the character c.
+make a function called rx_accepts takes ins, c returns yes
+  let op = ins[0]
+  if op == 0 then
+    return ins[1] == c
+  elif op == 1 then
+    return c != 10
+  elif op == 2 then
+    return rx_class_holds(ins, c)
+  end
+  return false
+end
+
+# The instructions a match can take its first character by: those reached
+# from the start through jumps and splits alone. false when an assertion or
+# the match itself is reached first, since then a match may begin where no
+# first character is taken.
+make a function called rx_firsts takes prog returns firsts
+  let seen = vec_new()
+  let k = 0
+  while k < list_len(prog) do
+    vec_push(seen, false)
+    let k = k + 1
+  end
+  let firsts = []
+  # a stack: its first top entries are the instructions still to look at
+  let todo = vec_new()
+  vec_push(todo, 0)
+  let top = 1
+  while top > 0 do
+    let top = top - 1
+    let pc = vec_get(todo, top)
+    if not vec_get(seen, pc) then
+      vec_set(seen, pc, true)
+      let ins = prog[pc]
+      let op = ins[0]
+      if op == 4 then
+        let top = rx_stack_put(todo, top, ins[1])
+      elif op == 3 then
+        let top = rx_stack_put(todo, top, ins[2])
+        let top = rx_stack_put(todo, top, ins[1])
+      elif op <= 2 then
+        let firsts = list_push(firsts, ins)
+      else
+        return false
+      end
+    end
+  end
+  return firsts
+end
+
+# pc put at place top of the vec stack, made longer when it is full; the new top.
+make a function called rx_stack_put takes stack, top, pc returns n
+  if top < vec_len(stack) then
+    vec_set(stack, top, pc)
+  else
+    vec_push(stack, pc)
+  end
+  return top + 1
+end
+
+# Whether some instruction of firsts takes c.
+make a function called rx_firsts_take takes firsts, c returns yes
+  let i = 0
+  while i < list_len(firsts) do
+    if rx_accepts(firsts[i], c) then
+      return true
+    end
+    let i = i + 1
+  end
+  return false
+end
+
 # The threads of one step: [count, pcs, starts], the first count entries of
 # the two vecs alive, highest priority first. Two of them are made for a
 # search and reused for every step, so a step allocates nothing.
@@ -472,25 +570,25 @@ make a function called rx_add_thread takes prog, list, seen, stamp, pc0, start, 
       vec_set(seen, pc, stamp)
       let ins = prog[pc]
       let op = ins[0]
-      if op == "jmp" then
+      if op == 4 then
         vec_set(stack, top, ins[1])
         let top = top + 1
-      elif op == "split" then
+      elif op == 3 then
         # the first alternative is taken first, so it goes on last
         vec_set(stack, top, ins[2])
         vec_set(stack, top + 1, ins[1])
         let top = top + 2
-      elif op == "bol" then
+      elif op == 6 then
         if pos == 0 then
           vec_set(stack, top, pc + 1)
           let top = top + 1
         end
-      elif op == "eol" then
+      elif op == 7 then
         if pos == list_len(codes) then
           vec_set(stack, top, pc + 1)
           let top = top + 1
         end
-      elif op == "wordb" then
+      elif op == 8 then
         let before = (pos > 0) and rx_is_word(codes[pos - 1])
         let after = (pos < list_len(codes)) and rx_is_word(codes[pos])
         if (before != after) != ins[1] then
@@ -508,11 +606,10 @@ make a function called rx_add_thread takes prog, list, seen, stamp, pc0, start, 
   return true
 end
 
-# The first match at or after from in codes: [start, end], or [-1, -1].
-make a function called rx_run takes prog, code_vec, from returns span
-  # a list reads faster than a vec, and vec_to_list shares the vec's, uncopied
-  let codes = vec_to_list(code_vec)
-  let n = list_len(codes)
+# What a search with the program prog runs in, made once and used by every
+# search with it: [seen, stack, clist, nlist, the next stamp, firsts]. (Each
+# search made its own, which cost more than the search for a short match.)
+make a function called rx_machine takes prog returns m
   let np = list_len(prog)
   let seen = vec_new()
   let stack = vec_new()
@@ -527,15 +624,47 @@ make a function called rx_run takes prog, code_vec, from returns span
   # and the first entry, before any is taken off
   vec_push(stack, 0)
   vec_push(stack, 0)
-  let stamp = 0
-  let clist = rx_threads_new(np)
-  let nlist = rx_threads_new(np)
+  let m = vec_new()
+  vec_push(m, seen)
+  vec_push(m, stack)
+  vec_push(m, rx_threads_new(np))
+  vec_push(m, rx_threads_new(np))
+  vec_push(m, 0)
+  vec_push(m, rx_firsts(prog))
+  return m
+end
+
+# The first match at or after from in codes: [start, end], or [-1, -1].
+make a function called rx_run takes prog, codes, from returns span
+  return rx_run_in(rx_machine(prog), prog, codes, from)
+end
+
+# rx_run in the machine m (rx_machine), which it leaves ready for the next.
+make a function called rx_run_in takes m, prog, codes, from returns span
+  let n = list_len(codes)
+  let seen = vec_get(m, 0)
+  let stack = vec_get(m, 1)
+  let clist = vec_get(m, 2)
+  let nlist = vec_get(m, 3)
+  # seen holds stamps of earlier searches, all below this one's
+  let stamp = vec_get(m, 4)
+  let firsts = vec_get(m, 5)
+  vec_set(clist, 0, 0)
+  vec_set(nlist, 0, 0)
   let found_start = 0 - 1
   let found_end = 0 - 1
   let pos = from
   let going = true
   while going do
     if found_start < 0 then
+      # with no thread alive, a match can start only where a first
+      # instruction takes the character: the positions before are passed
+      # over without a step each
+      if (firsts != false) and (vec_get(clist, 0) == 0) then
+        while (pos < n) and (not rx_firsts_take(firsts, codes[pos])) do
+          let pos = pos + 1
+        end
+      end
       rx_add_thread(prog, clist, seen, stamp, 0, pos, codes, pos, stack)
     end
     if vec_get(clist, 0) == 0 then
@@ -563,19 +692,12 @@ make a function called rx_run takes prog, code_vec, from returns span
         let tpc = vec_get(cpcs, t)
         let ins = prog[tpc]
         let op = ins[0]
-        if op == "match" then
+        if op == 5 then
           let found_start = vec_get(cstarts, t)
           let found_end = pos
           let cut = true
         elif c >= 0 then
-          let ok = false
-          if op == "char" then
-            let ok = ins[1] == c
-          elif op == "any" then
-            let ok = c != 10
-          elif op == "class" then
-            let ok = rx_class_holds(ins, c)
-          end
+          let ok = rx_accepts(ins, c)
           if ok then
             rx_add_thread(prog, nlist, seen, stamp, tpc + 1, vec_get(cstarts, t), codes, pos + 1, stack)
           end
@@ -594,6 +716,9 @@ make a function called rx_run takes prog, code_vec, from returns span
       end
     end
   end
+  vec_set(m, 2, clist)
+  vec_set(m, 3, nlist)
+  vec_set(m, 4, stamp + 1)
   return [found_start, found_end]
 end
 
@@ -627,14 +752,15 @@ end
 make a function called regex_replace takes text, pattern, replacement returns out
   require (type_of(text) == "string") and (type_of(pattern) == "string") and (type_of(replacement) == "string")
   let prog = rx_program(pattern)
+  let m = rx_machine(prog)
   let codes = rx_codes(text)
   let h = str_intern(text)
-  let n = vec_len(codes)
+  let n = list_len(codes)
   let b = sb_new()
   let pos = 0
   let going = true
   while going do
-    let span = rx_run(prog, codes, pos)
+    let span = rx_run_in(m, prog, codes, pos)
     if span[0] < 0 then
       rx_push_codes(b, h, pos, n)
       let going = false
@@ -663,13 +789,14 @@ end
 make a function called regex_find_all takes text, pattern returns found
   require (type_of(text) == "string") and (type_of(pattern) == "string")
   let prog = rx_program(pattern)
+  let m = rx_machine(prog)
   let codes = rx_codes(text)
   let h = str_intern(text)
-  let n = vec_len(codes)
+  let n = list_len(codes)
   let found = []
   let pos = 0
   while pos <= n do
-    let span = rx_run(prog, codes, pos)
+    let span = rx_run_in(m, prog, codes, pos)
     if span[0] < 0 then
       let pos = n + 1
     else
