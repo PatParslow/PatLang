@@ -651,11 +651,14 @@ the ends. An interval prints as `[lo,hi]` and stays an interval when its ends ar
   order they were added. A rule's body goals are solved against the same stores, except a goal
   written `pred(args) from NAME`, which is solved against the store named NAME alone.
   `solve(pred, args)` and `query` solve against the default store and the contracts store.
-- A search follows rules up to 2000 deep, as far as every target's stack goes (a browser's runs
-  out between 2000 and 10000). A search that would go deeper, through a rule that leads back to
-  itself or a longer chain, stops the program naming the goal, since an answer cut short would
-  read as "no". (It stopped at 200 and gave the answers found so far, silently.) Planning has no
-  limit: `plan` says there is no plan only when none exists.
+- A search follows rules up to 2000 deep. A search that would go deeper, through a rule that
+  leads back to itself or a longer chain, stops the program naming the goal, since an answer cut
+  short would read as "no". (It stopped at 200 and gave the answers found so far, silently.)
+  The search keeps its place on the heap, so it takes none of the program's stack however deep
+  it goes: a solve started deep in the program's own recursion stops at 2000 with the same
+  message on every target. (Each level once took a frame of the machine's stack, and on Linux a
+  few hundred calls of the program's own made a 2000-deep search crash instead, #283.) Planning
+  has no limit: `plan` says there is no plan only when none exists.
 - `solve_up_to(pred, args, n)` and `solve_up_to_in(stores, pred, args, n)` give the first `n`
   of the solutions `solve` and `solve_in` give, in the same order, and stop searching once they
   have them: asking whether a goal has a solution is `solve_up_to(pred, args, 1)`, one proof,

@@ -161,6 +161,11 @@ Feature: what functions, commands and includes give (spec 1.13)
     When reach from n0 to n100 and to n250 is solved, and then the rule that leads back to itself
     Then both reaches have their one answer, and the third stops the program naming the goal, nothing after it running
 
+  Scenario: a search takes none of the program's stack, however deep it goes
+    Given a solve started 3000 calls deep in the program's own recursion
+    When it follows a chain 1500 rules deep, then 700 nots inside one another, then a rule that leads back to itself
+    Then the chain and the nots answer, and the rule that leads back to itself stops the program at 2000 rules, naming the goal
+
   Scenario: exec_capture_io feeds a child's input while reading its output
     Given cmd typing a 300 KB file and then echoing its input with findstr, given 300 KB of input
     When exec_capture_io runs it with a 60 second timeout

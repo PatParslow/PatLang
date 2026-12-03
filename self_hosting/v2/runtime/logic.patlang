@@ -911,6 +911,25 @@ end
 # of the body at each goal made a body of n goals cost n squared, and solving
 # every goal in full before the next stopped no search early (review finding
 # O13).
+#
+# The search keeps its place on the heap, so however deep it goes it takes
+# none of the machine's stack. Each level of a search once took a frame there:
+# 2000 levels came so near the end of Linux's 8 MB that a few hundred calls of
+# the program's own, or one more temporary in the resolver, made a search
+# crash where it should have stopped (#283).
+#
+# What is being proved is held in four variables: what is left (a chain of
+# frames), the bindings, the vec its solutions go to, and how many that vec
+# may hold. Beneath it is a stack of the places a search can go back to:
+#   [1, out, limit, subst, next, stores, args, depth, pred]: a goal with rules
+#     left to try, beside it in progress [the store it is at, that store's
+#     candidate rules, the next of them to try];
+#   [2, out, limit, subst, next, found]: a not, whose own search, above it,
+#     goes to found; once that has ended, the proof goes on to next when found
+#     is empty.
+# Taking a rule proves its body first, its goal staying on the stack while
+# rules after it may fit, so the solutions come in the order a recursive
+# search finds them. A place whose vec is full is dropped.
 
 make a function called rt_frame takes stores, body, at, depth, parent returns frame
   require (value_class(stores) == 9) and (value_class(body) == 9) and (value_class(at) == 2) and (value_class(depth) == 2)
@@ -928,79 +947,189 @@ end
 
 make a function called rt_prove takes frame, subst, out, limit returns done
   require (value_class(subst) == 9) and (value_class(out) == 12) and (value_class(limit) == 2)
-  if rt_resolve_full(out, limit) then
-    let done = true
-    ensure value_class(done) == 1
-    return done
-  end
-  # the next goal: the first frame, from this one up, with goals left
-  let f = frame
-  let looking = value_class(f) == 9
-  while looking do
-    if f[2] < list_len(f[1]) then
-      let looking = false
-    else
-      let f = f[4]
-      let looking = value_class(f) == 9
+  let places = vec_new()
+  let progress = vec_new()
+  let top = 0
+  let cf = frame
+  let cs = subst
+  let co = out
+  let cl = limit
+  let proving = true
+  while (proving or (top > 0)) and (not rt_resolve_full(out, limit)) do
+    if proving and rt_resolve_full(co, cl) then
+      let proving = false
     end
-  end
-  if value_class(f) != 9 then
-    vec_push(out, subst)
-    let done = true
-    ensure value_class(done) == 1
-    return done
-  end
-  let stores = f[0]
-  let goal = f[1][f[2]]
-  let depth = f[3]
-  let next = rt_frame(stores, f[1], f[2] + 1, depth, f[4])
-  # The goals the solver answers itself (neq, the comparisons, not) are
-  # proved in a function of their own. This frame is on the stack once for
-  # every level of a search, and every expression here adds to it: a search
-  # 2000 deep runs close to the limit of Linux's stack, and the comparisons
-  # written here overflowed it before the depth limit could stop the program.
-  if rt_is_builtin_goal(goal[0]) then
-    return rt_prove_builtin(goal, f, next, subst, out, limit)
-  end
-  let goal_stores = stores
-  if list_len(goal) > 2 then
-    let goal_stores = [logic_store_named(goal[2])]
-  end
-  # 2000 deep is as far as every target's stack goes (a browser's ran out
-  # between 2000 and 10000, measured 2026-11-17); an answer cut short would
-  # read as "no", so the search stops the program instead
-  if depth > 2000 then
-    print("solve: the search for " + goal[0] + " went deeper than 2000 rules: a rule that leads back to itself, or a chain longer than solve follows (spec 1.13)")
-    rt_stop(89)
-  end
-  let pred = goal[0]
-  let args = apply_subst(goal[1], subst)
-  let s = 0
-  while (s < list_len(goal_stores)) and (not rt_resolve_full(out, limit)) do
-    let rules = rt_store_candidates(goal_stores[s], pred, args, subst)
-    let i = 0
-    while (i < list_len(rules)) and (not rt_resolve_full(out, limit)) do
-      let rule = rules[i]
-      if rt_may_unify(args, rule[1], subst) then
-        if (list_len(rule[2]) > 0) or (not rt_is_ground(rule[1])) then
-          let rule = logic_fresh_rename(rule)
-        end
-        let u = unify_args(args, rule[1], subst)
-        if u[0] == "Ok" then
-          rt_prove(rt_frame(goal_stores, rule[2], 0, depth + 1, next), u[1], out, limit)
+    let trying = false
+    if proving then
+      # the next goal: the first frame, from this one up, with goals left
+      let f = cf
+      let looking = value_class(f) == 9
+      while looking do
+        if f[2] < list_len(f[1]) then
+          let looking = false
+        else
+          let f = f[4]
+          let looking = value_class(f) == 9
         end
       end
-      let i = i + 1
+      if value_class(f) != 9 then
+        vec_push(co, cs)
+        let proving = false
+      else
+        let goal = f[1][f[2]]
+        let next = rt_frame(f[0], f[1], f[2] + 1, f[3], f[4])
+        if goal[0] == "not" then
+          let found = vec_new()
+          rt_slot_set(places, top, [2, co, cl, cs, next, found])
+          rt_slot_set(progress, top, 0)
+          let top = top + 1
+          let cf = rt_frame(f[0], [rt_not_goal(goal, f, cs)], 0, f[3] + 1, 0)
+          let cs = []
+          let co = found
+          let cl = 1
+        elif rt_is_builtin_goal(goal[0]) then
+          if rt_builtin_holds(goal, cs) then
+            let cf = next
+          else
+            let proving = false
+          end
+        else
+          let goal_stores = f[0]
+          if list_len(goal) > 2 then
+            let goal_stores = [logic_store_named(goal[2])]
+          end
+          # 2000 deep is as far as a search goes. It takes no stack (above),
+          # so this is not the machine's limit: a rule that leads back to
+          # itself would go on until memory ran out, and an answer cut short
+          # would read as "no", so the search stops the program instead
+          if f[3] > 2000 then
+            print("solve: the search for " + goal[0] + " went deeper than 2000 rules: a rule that leads back to itself, or a chain longer than solve follows (spec 1.13)")
+            rt_stop(89)
+          end
+          let g_out = co
+          let g_limit = cl
+          let g_subst = cs
+          let g_next = next
+          let stores = goal_stores
+          let args = apply_subst(goal[1], cs)
+          let g_depth = f[3]
+          let pred = goal[0]
+          let s = 0
+          let rules = 0
+          let r = 0
+          let fresh = true
+          let trying = true
+          let proving = false
+        end
+      end
+    else
+      # back to the last place on the stack
+      let p = vec_get(places, top - 1)
+      if rt_resolve_full(p[1], p[2]) then
+        rt_places_drop(places, progress, top)
+        let top = top - 1
+      elif p[0] == 2 then
+        rt_places_drop(places, progress, top)
+        let top = top - 1
+        if vec_len(p[5]) == 0 then
+          let cf = p[4]
+          let cs = p[3]
+          let co = p[1]
+          let cl = p[2]
+          let proving = true
+        end
+      else
+        let at = vec_get(progress, top - 1)
+        let g_out = p[1]
+        let g_limit = p[2]
+        let g_subst = p[3]
+        let g_next = p[4]
+        let stores = p[5]
+        let args = p[6]
+        let g_depth = p[7]
+        let pred = p[8]
+        let s = at[0]
+        let rules = at[1]
+        let r = at[2]
+        let fresh = false
+        let trying = true
+      end
     end
-    let s = s + 1
+    if trying then
+      # the goal pred(args)'s next rule that unifies, from rule r of store s on
+      while (not proving) and (s < list_len(stores)) do
+        if value_class(rules) != 9 then
+          let rules = rt_store_candidates(stores[s], pred, args, g_subst)
+          let r = 0
+        end
+        while (not proving) and (r < list_len(rules)) do
+          let rule = rules[r]
+          let r = r + 1
+          if rt_may_unify(args, rule[1], g_subst) then
+            if (list_len(rule[2]) > 0) or (not rt_is_ground(rule[1])) then
+              let rule = logic_fresh_rename(rule)
+            end
+            let u = unify_args(args, rule[1], g_subst)
+            if u[0] == "Ok" then
+              let cf = rt_frame(stores, rule[2], 0, g_depth + 1, g_next)
+              let cs = u[1]
+              let co = g_out
+              let cl = g_limit
+              let proving = true
+            end
+          end
+        end
+        if not proving then
+          let s = s + 1
+          let rules = 0
+        end
+      end
+      # the goal is a place to come back to while it has rules left: a goal
+      # with one rule that fits, as each of a chain's are, never is
+      let more = proving and ((r < list_len(rules)) or (s + 1 < list_len(stores)))
+      if fresh then
+        if more then
+          rt_slot_set(places, top, [1, g_out, g_limit, g_subst, g_next, stores, args, g_depth, pred])
+          rt_slot_set(progress, top, [s, rules, r])
+          let top = top + 1
+        end
+      elif more then
+        vec_set(progress, top - 1, [s, rules, r])
+      else
+        rt_places_drop(places, progress, top)
+        let top = top - 1
+      end
+    end
   end
   let done = true
   ensure value_class(done) == 1
   return done
 end
 
-# The query's arguments under each of the first limit ways (-1: every way)
-# of proving it from a list of stores, in the order the search finds them.
+# the top place, at top - 1, let go of: what it holds is freed now, not when
+# the place is next used
+make a function called rt_places_drop takes places, progress, top returns r
+  require (value_class(places) == 12) and (value_class(progress) == 12) and (value_class(top) == 2) and (top > 0)
+  vec_set(places, top - 1, 0)
+  vec_set(progress, top - 1, 0)
+  let r = true
+  ensure value_class(r) == 1
+  return r
+end
+
+# x put at place i of the vec v, which holds at least i things
+make a function called rt_slot_set takes v, i, x returns r
+  require (value_class(v) == 12) and (value_class(i) == 2) and (i >= 0) and (i <= vec_len(v)) and value_live(x)
+  if i < vec_len(v) then
+    vec_set(v, i, x)
+  else
+    vec_push(v, x)
+  end
+  let r = v
+  ensure vec_len(r) > i
+  return r
+end
+
 make a function called rt_is_builtin_goal takes name returns yes
   require value_live(name)
   let yes = (name == "neq") or (name == "lt") or (name == "le") or (name == "gt") or (name == "ge") or (name == "not")
@@ -1008,32 +1137,28 @@ make a function called rt_is_builtin_goal takes name returns yes
   return yes
 end
 
-# A comparison or a not, the goal of frame f, proved, the proof going on to
-# next when it holds.
-make a function called rt_prove_builtin takes goal, f, next, subst, out, limit returns done
-  require (value_class(goal) == 9) and (value_class(f) == 9) and (value_class(subst) == 9) and (value_class(out) == 12)
+# whether a neq or a comparison, the goal, holds under subst
+make a function called rt_builtin_holds takes goal, subst returns yes
+  require (value_class(goal) == 9) and (value_class(subst) == 9)
+  let a = logic_walk(goal[1][0], subst)
+  let b = logic_walk(goal[1][1], subst)
   if goal[0] == "neq" then
-    if logic_walk(goal[1][0], subst) != logic_walk(goal[1][1], subst) then
-      rt_prove(next, subst, out, limit)
-    end
-    let done = true
-    ensure value_class(done) == 1
-    return done
+    let yes = a != b
+  else
+    let yes = rt_compare_holds(goal[0], a, b)
   end
-  if goal[0] != "not" then
-    if rt_compare_holds(goal[0], logic_walk(goal[1][0], subst), logic_walk(goal[1][1], subst)) then
-      rt_prove(next, subst, out, limit)
-    end
-    let done = true
-    ensure value_class(done) == 1
-    return done
-  end
-  # negation as failure: the goal under the bindings so far has no proof
-  # from the same stores, for any values of the variables still unbound in
-  # it ("S has no paragraph P" for any P). One of those the body's later
-  # goals use would make the answer hang on the goals' order: refused.
-  # The goal is ["not", [pred, arg, ...]], its arguments at the top, where
-  # a rule's renaming reaches them.
+  ensure value_class(yes) == 1
+  return yes
+end
+
+# The goal a not, the goal of frame f, searches for under subst: negation as
+# failure, the goal having no proof from the same stores for any values of the
+# variables still unbound in it ("S has no paragraph P" for any P). One of
+# those the body's later goals use would make the answer hang on the goals'
+# order: refused. The goal is ["not", [pred, arg, ...]], its arguments at the
+# top, where a rule's renaming reaches them.
+make a function called rt_not_goal takes goal, f, subst returns inner
+  require (value_class(goal) == 9) and (value_class(f) == 9) and (value_class(subst) == 9)
   let inner_args = []
   let a = 1
   while a < list_len(goal[1]) do
@@ -1047,14 +1172,8 @@ make a function called rt_prove_builtin takes goal, f, next, subst, out, limit r
       rt_stop(70)
     end
   end
-  let found = vec_new()
-  rt_prove(rt_frame(f[0], [inner], 0, f[3] + 1, 0), [], found, 1)
-  if vec_len(found) == 0 then
-    rt_prove(next, subst, out, limit)
-  end
-  let done = true
-  ensure value_class(done) == 1
-  return done
+  ensure value_class(inner) == 9
+  return inner
 end
 
 # whether a variable in terms is in a goal of body from the goal at from on
@@ -1137,6 +1256,8 @@ make a function called rt_compare_holds takes op, a, b returns yes
   return yes
 end
 
+# The query's arguments under each of the first limit ways (-1: every way)
+# of proving it from a list of stores, in the order the search finds them.
 make a function called rt_solve_limited takes stores, pred, query_args, limit returns solutions
   require (value_class(stores) == 9) and value_live(pred) and (value_class(query_args) == 9) and (value_class(limit) == 2)
   let out = vec_new()
