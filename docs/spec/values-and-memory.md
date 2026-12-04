@@ -867,7 +867,11 @@ requires. It is invisible to programs. The rules:
    type word and no call, and its result is a bool or an int, so a slot it
    writes can be such a slot too. It knows an operand is a bool in the same
    way, and `==` or `!=` of two such bools is also the machine comparison of
-   their data words. `+`, `-` and `*` of two such ints skip the
+   their data words. A parameter is any value, but where a test
+   `value_class(p) == 2` has held on every path and nothing has written `p`
+   since, the compiler knows `p` is an int. Such a test can be a `require`
+   clause or a conjunct of one, since a failed clause never goes on, or the
+   condition of an `if`. `+`, `-` and `*` of two such ints skip the
    tests and still call the operator's function on an overflow, `%` on a
    zero divisor and `/` when the quotient is not whole. A branch on a slot
    only ever holding unit, a bool or an int reads its data word alone

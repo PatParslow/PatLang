@@ -81,7 +81,7 @@ below; step 3 (registers) follows once enough slots are known ints.
    known bools. Done 2026-12-04: a loop comparing two bools each round went
    from 55 to 15 cycles a round. The runtime's own paths gained nothing
    measurable (making and dropping a vec stays about 3,040 cycles, `[i, 2]`
-   about 1,170). Still to do: a flow bit for each parameter.
+   about 1,170). Each parameter now has its flow bit.
 1. **Facts from contracts.** A conjunct of a `require` gives facts about a
    parameter on every path after the check: `value_class(p) == 2`, and
    bounds such as `p >= c`, `p < c`, `p <= q`. An `ensure` gives the same
@@ -94,6 +94,15 @@ below; step 3 (registers) follows once enough slots are known ints.
    relies on is therefore either proven or checked, and nothing unproven goes
    unchecked (owner, 2026-12-04). `ensure value_class(r) == 2` stays the way
    to say "an int, never a bigint".
+
+   The require half was done 2026-12-04 (`xv_class_facts`). A failed clause
+   now ends its path with `return` in the IR, since it never goes on. The
+   constant-time check's `ct_stops` became a greatest fixed point, so the
+   call cycle rt_stop, rt_contract_failed, rt_stop still counts as stopping.
+   Five comparisons of two required-int parameters went from 18.6 to 13.7
+   cycles a round, the same as for known ints. The allocator and the vec
+   and list costs did not change: their arithmetic waits on ranges. Still
+   to do: ensures, proven or kept checked with a warning.
 2. **Ranges.** Each slot known to be an int carries an interval, from
    constants, contracts, `list_len` and similar functions (whose ensures
    bound them), and loop tests (`while i < n`). An overflow test is dropped

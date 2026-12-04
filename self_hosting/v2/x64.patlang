@@ -1809,7 +1809,7 @@ make a function called xv_assigned_operands takes func returns ok
         let here = (vec_get(ev_block, rs) == blk) and vec_get(ev_set, rs)
         if not here then
           let all_set = false
-          if (vec_get(ev_block, rs) != blk) and (rs >= nparams) and (vec_get(bit, rs) < 0) then
+          if (vec_get(ev_block, rs) != blk) and (vec_get(bit, rs) < 0) then
             vec_set(bit, rs, nbits)
             let nbits = nbits + 1
           end
@@ -1906,7 +1906,7 @@ make a function called xv_assigned_operands takes func returns ok
     let blk = blk + 1
   end
   # ins_of[b]: what is certainly written on entry to block b, once a path
-  # reaches it (reached). Entry: nothing tracked is written.
+  # reaches it (reached). Entry: the parameters, which the caller wrote.
   let ins_of = vec_new()
   let reached = vec_new()
   let blk = 0
@@ -1915,7 +1915,15 @@ make a function called xv_assigned_operands takes func returns ok
     vec_push(reached, blk == 0)
     let blk = blk + 1
   end
-  vec_set(ins_of, 0, xv_bits_new(nwords, 0))
+  let entry = xv_bits_new(nwords, 0)
+  let s = 0
+  while s < nparams do
+    if vec_get(bit, s) >= 0 then
+      xv_bits_set(entry, vec_get(bit, s))
+    end
+    let s = s + 1
+  end
+  vec_set(ins_of, 0, entry)
   let changed = true
   while changed do
     let changed = false
@@ -2053,6 +2061,301 @@ make a function called xv_bits_has takes bits, k returns yes
   return word_and(vec_get(bits, word_div(k, 62)), word_shl(1, word_rem(k, 62))) != 0
 end
 
+# [starts, succs]: the blocks of the flow analyses. A block starts at the
+# first instruction, at a label, and after an instruction that ends one
+# (xv_ends_block); succs[b] lists the blocks it can go on to.
+make a function called xv_flow_blocks takes instrs returns blocks
+  let n = list_len(instrs)
+  let starts = vec_new()
+  let block_of_label = vec_new()
+  let i = 0
+  while i < n do
+    let begins = (i == 0) or (instrs[i][0] == "label")
+    if (i > 0) and xv_ends_block(instrs[i - 1][0]) then
+      let begins = true
+    end
+    if begins then
+      vec_push(starts, i)
+    end
+    if instrs[i][0] == "label" then
+      let lab = instrs[i][1]
+      while vec_len(block_of_label) <= lab do
+        vec_push(block_of_label, 0 - 1)
+      end
+      vec_set(block_of_label, lab, vec_len(starts) - 1)
+    end
+    let i = i + 1
+  end
+  let nb = vec_len(starts)
+  let succs = vec_new()
+  let blk = 0
+  while blk < nb do
+    let last = n
+    if blk + 1 < nb then
+      let last = vec_get(starts, blk + 1)
+    end
+    let tail = instrs[last - 1]
+    let targets = []
+    if tail[0] == "jump" then
+      let targets = [vec_get(block_of_label, tail[1])]
+    elif tail[0] == "branch" then
+      let targets = [vec_get(block_of_label, tail[2]), vec_get(block_of_label, tail[3])]
+    elif tail[0] == "unwound" then
+      let targets = [vec_get(block_of_label, tail[2])]
+      if blk + 1 < nb then
+        let targets = list_push(targets, blk + 1)
+      end
+    elif (tail[0] != "return") and (tail[0] != "unwind") and (blk + 1 < nb) then
+      let targets = [blk + 1]
+    end
+    vec_push(succs, targets)
+    let blk = blk + 1
+  end
+  ensure (vec_len(starts) == nb) and (vec_len(succs) == nb)
+  return [starts, succs]
+end
+
+# The word in a sparse map of slots to words (pairs [slot, word]), 0 if none.
+make a function called xv_imp_get takes imp, s returns w
+  let k = 0
+  while k < vec_len(imp) do
+    if vec_get(imp, k)[0] == s then
+      return vec_get(imp, k)[1]
+    end
+    let k = k + 1
+  end
+  return 0
+end
+
+# A copy of the map with s mapped to w (dropped when w is 0).
+make a function called xv_imp_put takes imp, s, w returns out
+  let out = vec_new()
+  let k = 0
+  while k < vec_len(imp) do
+    if vec_get(imp, k)[0] != s then
+      vec_push(out, vec_get(imp, k))
+    end
+    let k = k + 1
+  end
+  if w != 0 then
+    vec_push(out, [s, w])
+  end
+  return out
+end
+
+# A copy of the map with the bits of mask taken out of every word.
+make a function called xv_imp_kill takes imp, mask returns out
+  let out = vec_new()
+  let k = 0
+  while k < vec_len(imp) do
+    let w = word_and(vec_get(imp, k)[1], word_xor(mask, 0 - 1))
+    if w != 0 then
+      vec_push(out, [vec_get(imp, k)[0], w])
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+# For each instruction, a word whose bit p (p < 62, a parameter) says the
+# parameter is certainly an int there: on every path to it a test
+# value_class(p) == 2 held and nothing wrote p since. This is what a
+# require of the test establishes, since a failed clause never goes on
+# (lower.patlang, lw_contract), and what an if on it establishes in its
+# branch.
+#
+# A must analysis over blocks. Its state: known, the bits certain here; and
+# imp, for some bool slots b, the further bits certain wherever b is true
+# (all of them when b holds false), which carries a test through the
+# branches and joins of `and` and `or`.
+make a function called xv_class_facts takes func returns facts
+  require ir_well_formed(func, true)
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let np = ir_fn_nparams(func)
+  if np > 62 then
+    let np = 62
+  end
+  let facts = vec_new()
+  let i = 0
+  while i < n do
+    vec_push(facts, 0)
+    let i = i + 1
+  end
+  if np == 0 then
+    ensure vec_len(facts) == n
+    return facts
+  end
+  let blocks = xv_flow_blocks(instrs)
+  let starts = blocks[0]
+  let succs = blocks[1]
+  let nb = vec_len(starts)
+  let in_known = vec_new()
+  let in_imp = vec_new()
+  let reached = vec_new()
+  let blk = 0
+  while blk < nb do
+    vec_push(in_known, 0)
+    vec_push(in_imp, vec_new())
+    vec_push(reached, blk == 0)
+    let blk = blk + 1
+  end
+  let changed = true
+  while changed do
+    let changed = false
+    let blk = 0
+    while blk < nb do
+      if vec_get(reached, blk) then
+        let first = vec_get(starts, blk)
+        let last = n
+        if blk + 1 < nb then
+          let last = vec_get(starts, blk + 1)
+        end
+        let known = vec_get(in_known, blk)
+        let imp = vec_get(in_imp, blk)
+        # what this block's temporaries hold: vc, slots holding
+        # value_class of a parameter (pairs [slot, p + 1]); two, slots
+        # holding the int 2
+        let vc = vec_new()
+        let two = vec_new()
+        let j = first
+        while j < last do
+          let ins = instrs[j]
+          let op = ins[0]
+          vec_set(facts, j, known)
+          if (op == "clear") or xv_writes_slot(op) then
+            let d = ins[1]
+            let w = 0
+            if (op == "const") and (ins[2] == "bool") and (ins[3] == "0") then
+              let w = 0 - 1
+            elif (op == "op") and (ins[2] == "==") then
+              let pa = xv_imp_get(vc, ins[3])
+              let pc = xv_imp_get(vc, ins[4])
+              if (pa > 0) and (xv_imp_get(two, ins[4]) > 0) then
+                let w = word_shl(1, pa - 1)
+              elif (pc > 0) and (xv_imp_get(two, ins[3]) > 0) then
+                let w = word_shl(1, pc - 1)
+              end
+            elif (op == "copy") or (op == "move") then
+              let w = xv_imp_get(imp, ins[2])
+            end
+            if d < np then
+              let mask = word_shl(1, d)
+              let known = word_and(known, word_xor(mask, 0 - 1))
+              let imp = xv_imp_kill(imp, mask)
+              let w = word_and(w, word_xor(mask, 0 - 1))
+              let vc = xv_imp_kill_value(vc, d + 1)
+            end
+            let imp = xv_imp_put(imp, d, w)
+            let p1 = 0
+            if (op == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) and (ins[3][0] < np) then
+              let p1 = ins[3][0] + 1
+            end
+            let vc = xv_imp_put(vc, d, p1)
+            let is_two = 0
+            if (op == "const") and (ins[2] == "int") and (ins[3] == "2") then
+              let is_two = 1
+            end
+            let two = xv_imp_put(two, d, is_two)
+            if op == "move" then
+              let imp = xv_imp_put(imp, ins[2], 0)
+              let vc = xv_imp_put(vc, ins[2], 0)
+              let two = xv_imp_put(two, ins[2], 0)
+            end
+          end
+          let j = j + 1
+        end
+        let tail = instrs[last - 1]
+        let targets = vec_get(succs, blk)
+        let e = 0
+        while e < list_len(targets) do
+          let out_known = known
+          if (tail[0] == "branch") and (e == 0) then
+            let out_known = word_or(known, xv_imp_get(imp, tail[1]))
+          end
+          if xv_class_join(in_known, in_imp, reached, targets[e], out_known, imp) then
+            let changed = true
+          end
+          let e = e + 1
+        end
+      end
+      let blk = blk + 1
+    end
+  end
+  ensure vec_len(facts) == n
+  return facts
+end
+
+# The map with every entry whose word is v dropped.
+make a function called xv_imp_kill_value takes imp, v returns out
+  let out = vec_new()
+  let k = 0
+  while k < vec_len(imp) do
+    if vec_get(imp, k)[1] != v then
+      vec_push(out, vec_get(imp, k))
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+# Joins a path's state (known, imp) into block t's entry state: the facts
+# certain on every path. Whether the entry state changed.
+make a function called xv_class_join takes in_known, in_imp, reached, t, known, imp returns changed
+  if not vec_get(reached, t) then
+    vec_set(reached, t, true)
+    vec_set(in_known, t, known)
+    vec_set(in_imp, t, imp)
+    return true
+  end
+  let old_known = vec_get(in_known, t)
+  let old_imp = vec_get(in_imp, t)
+  let new_known = word_and(old_known, known)
+  # a bool slot's further bits: those certain where it is true on both
+  # sides, beyond what is certain anyway
+  let merged = vec_new()
+  let k = 0
+  while k < vec_len(old_imp) do
+    let s = vec_get(old_imp, k)[0]
+    let w = word_and(word_or(old_known, vec_get(old_imp, k)[1]), word_or(known, xv_imp_get(imp, s)))
+    let w = word_and(w, word_xor(new_known, 0 - 1))
+    if w != 0 then
+      vec_push(merged, [s, w])
+    end
+    let k = k + 1
+  end
+  # a slot only this path maps: certain where true there, and on the other
+  # side only what is certain anyway
+  let k = 0
+  while k < vec_len(imp) do
+    let s = vec_get(imp, k)[0]
+    if xv_imp_get(old_imp, s) == 0 then
+      let w = word_and(word_or(known, vec_get(imp, k)[1]), old_known)
+      let w = word_and(w, word_xor(new_known, 0 - 1))
+      if w != 0 then
+        vec_push(merged, [s, w])
+      end
+    end
+    let k = k + 1
+  end
+  let same = (new_known == old_known) and (vec_len(merged) == vec_len(old_imp))
+  if same then
+    let k = 0
+    while k < vec_len(merged) do
+      if xv_imp_get(old_imp, vec_get(merged, k)[0]) != vec_get(merged, k)[1] then
+        let same = false
+      end
+      let k = k + 1
+    end
+  end
+  if same then
+    return false
+  end
+  vec_set(in_known, t, new_known)
+  vec_set(in_imp, t, merged)
+  return true
+end
+
 # [inline, known, plain_branch]:
 # - inline: for each slot, whether it only ever holds an inline value: it is
 #   written, and no write to it, a clear's included, can give a counted value
@@ -2070,6 +2373,12 @@ make a function called xv_kind_analysis takes func returns result
   let nslots = ir_fn_nslots(func)
   let nparams = ir_fn_nparams(func)
   let assigned = xv_assigned_operands(func)
+  # where a test showed a parameter is an int (xv_class_facts)
+  let class_facts = xv_class_facts(func)
+  let np_facts = nparams
+  if np_facts > 62 then
+    let np_facts = 62
+  end
   # kinds: what the writes other than clears give; a parameter any value.
   # Starting from nothing, each round can only add bits, so this ends.
   let kinds = vec_new()
@@ -2118,6 +2427,9 @@ make a function called xv_kind_analysis takes func returns result
         let r = 0
         while r < list_len(reads) do
           let rk = vec_get(kinds, reads[r])
+          if (reads[r] < np_facts) and (word_and(vec_get(class_facts, i), word_shl(1, reads[r])) != 0) then
+            let rk = 4
+          end
           if word_and(rk, word_xor(want, 0 - 1)) != 0 then
             let fits = false
           end
@@ -2130,7 +2442,11 @@ make a function called xv_kind_analysis takes func returns result
       end
       if (op != "clear") and xv_writes_slot(op) then
         let d = ins[1]
-        let k = word_or(vec_get(kinds, d), xv_write_kind(ins, kinds, vec_get(known, i)))
+        let wk = xv_write_kind(ins, kinds, vec_get(known, i))
+        if ((op == "copy") or (op == "move")) and (ins[2] < np_facts) and (word_and(vec_get(class_facts, i), word_shl(1, ins[2])) != 0) then
+          let wk = 4
+        end
+        let k = word_or(vec_get(kinds, d), wk)
         if k != vec_get(kinds, d) then
           vec_set(kinds, d, k)
           let changed = true

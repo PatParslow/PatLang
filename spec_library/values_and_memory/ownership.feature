@@ -32,9 +32,9 @@ Feature: five ownership rules, and no others (spec 2.2)
     Then the first tests no type word's heap bit, the second still does, and they print 342 and 4
 
   Scenario: an operator on two values known to be ints is the machine operation alone
-    Given a function comparing and or-ing locals set only from machine words, one comparing two bools so set, one comparing such a bool with an int, and one comparing a local set on one path only
+    Given functions comparing and or-ing locals set only from machine words, comparing two bools so set, comparing a parameter after its require says it is an int, comparing such a bool with an int, comparing a parameter before its require, and comparing a local set on one path only
     When their generated code is inspected
-    Then the first two call no operator's function, the third still calls op_eq, the last still calls op_lt, and they print what they did, then stop
+    Then the first three call no operator's function, the others still call op_eq or op_lt, and they print what they did, then stop
 
   Scenario: every ownership fact the compiler uses comes from these rules
     Given the compiler's source
