@@ -50,3 +50,8 @@ Feature: an integer is an int exactly when it fits in 64 bits (spec 1.3)
     Given a loop evaluating 18446744073709551616 20000 times, and one copying a variable holding it
     When each runs five times after a warm-up, and the literal is used in arithmetic
     Then the best literal run takes no more than four times the best copying run, and the literal is the number it says
+
+  Scenario: comparing bigints for equality costs about what comparing short strings does
+    Given the strings abc and abd, the bigints 2^64 and 2^64 + 1, 2^64 made again by arithmetic, and the int 2
+    When each pair is compared for equality 5000 times, five times after a warm-up
+    Then each bigint comparison costs at most eight times the string comparison, and each gives what it did

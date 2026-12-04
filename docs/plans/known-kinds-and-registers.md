@@ -1,0 +1,138 @@
+# Known ints from contracts and calls, then in registers (#285)
+
+Status: reviewed and agreed 2026-12-04, nothing built yet. Measured 2026-12-03, compiled,
+`cpu_cycles`, the cheapest of five or more readings; the readings marked (b)
+were taken while the gates ran and are a little high.
+
+## What the remaining cost is made of
+
+The bounded items of #285 are done: inline reads and vec writes, bigint
+literals made once, the 2^63 and 2^64 moduli, bigint ordering and equality,
+the regex VM. What is left is spread thinly over every runtime helper.
+
+| what | cycles |
+|---|---|
+| a loop round adding to a variable | 7 |
+| a call of `k0()`, no arguments, returning a constant (b) | 6 over the loop |
+| a call with three int arguments and a `require` on them (b) | 33 over the loop |
+| `rt_batch_high()`, a constant (b) | 5 over the loop |
+| `rt_class_index(48)`: one `require`, a compare, a shift, a subtract (b) | 30 |
+| `rt_size_class(16)` (b) | 36 |
+| `rt_alloc(32)` + `rt_free` (b) | 360 to 410 |
+| `vec_new()` made / dropped | 880 / 1,990 |
+| of which registering with the cycle collector, both together | about 820 |
+| `mod_make(i, 2^62)` | 1,920 |
+
+A call itself is cheap. The cost is in the bodies: a helper whose logic is
+three instructions costs 30 to 40 cycles, and `rt_alloc` with `rt_free` calls
+eight of them and does a dozen operations of its own. Each operation there
+takes the generic path, because the compiler knows a slot holds an int only
+when every write to it gives one (spec 2.2 rule 5), and two kinds of write
+never do:
+
+1. **A parameter** is any value. `rt_class_index(size)` begins
+   `require (size >= 24) and (word_and(size, 7) == 0)`: both comparisons test
+   `size`'s type word and keep a fallback call, and so does every later use.
+2. **A call's result** is any value. In `rt_alloc`, `ctx = rt_context()`,
+   `idx = rt_class_index(size)` and `size = rt_size_class(payload)` are all
+   unknown, so `ctx + 16 + 8 * idx` is three generic operations with overflow
+   tests and fallback calls.
+
+## Proposal, in three steps, each measured before the next
+
+### 1. Kinds from `require`
+
+After `require value_class(p) == 2` (or a conjunction containing it), `p` is
+an int on every path that goes on: `rt_contract_failed` calls `rt_stop`,
+which exits or, inside a world call, returns the unwinding mark, and the
+`unwound` test after the call sends that to the unwind tail. Checked
+2026-12-03 in `core.patlang` and the IR of `rt_modw_of_int`.
+
+So the kind analysis (`xv_kind_analysis`) treats the edge out of a
+contract's failure branch as unreachable, and a `value_class(p) == 2` test
+that held on the way in as a write of an int to `p`. Most runtime helpers
+already state it; those that state `p >= 0` alone would gain by adding it,
+which also strengthens their contracts.
+
+Expected effect: the arithmetic and comparisons in helpers like
+`rt_class_index`, `rt_size_class`, `rt_cycle_index_off` and `word_*` callers
+become the machine instruction.
+
+Risk: none to correctness if the analysis only uses tests that dominate the
+use. Constant-time check unaffected (it reads the IR before ownership).
+
+### 2. Return kinds across functions
+
+A whole-program pass before code generation records, for each function,
+whether every `return` gives a known int (by the same analysis, iterated to
+a fixed point over the call graph, starting from "unknown"). A call of such a
+function writes a known int. `jobs.patlang` already hands each function's
+job the program facts (`xv_facts_used`), so this is one more fact.
+
+Shadowing keeps this sound: a program function named like a runtime one is
+renamed (`lw_shadowing`), so a call by name is always to the function the
+fact describes. A closure call (`callv`) stays unknown.
+
+Expected effect, with step 1: `rt_alloc`'s `size`, `ctx` and `idx`, and
+`rt_free`'s, are known ints, so the allocator's bodies cost about their
+logic. Every list, string, closure and vec pays the allocator.
+
+Risk: the compiler's cache keys. A function's code now depends on another
+function's return kind, so the fact must be part of the job's key, or a
+change to a callee's return kind would leave a stale chunk. The `compiler`
+unit's two-generation check would catch it, but the cache in day-to-day use
+would not.
+
+### 3. Known ints in registers
+
+Within a function, the slots the analysis proves int keep their data word in
+a callee-saved register (rbx, r12 to r15; the type word is implied), chosen
+by use count, with loop variables first. The function saves the registers it
+uses in its prologue and restores them at each `return` and at the unwind
+tail. The rest of a slot's life does not change: it is never released (it is
+inline), and a call passes it by pushing the register with a type word of 2.
+
+Expected effect: a tight int loop from about 7 cycles a round to 2 or 3, and
+the same in every runtime helper's loops (`rt_mag_cmp`, `rt_bigint_eq`,
+`rt_lb_*`, the regex VM).
+
+Risk: the largest of the three. Every instruction form in `x64.patlang`
+that reads `xv_t(s)` or `xv_d(s)` needs the register form, and
+`bootstrap/ir_reader.py` (which reads the IR, not the assembly) is
+unaffected, but the generated code of the compiler itself changes, so the
+`compiler` unit builds a third generation. Windows Defender quarantined one
+compiler built after a code-generation change (#285, 2026-11-29); a release
+build is checked before it is published.
+
+### Measuring
+
+Before and after each step, with the same fixtures: `rt_alloc` + `rt_free`,
+`vec_new` made and dropped, `[1, 2]` made and dropped, `1/3 + 2/7`, a loop
+adding up k, `mod_make(i, 2^62)`, the regex pass on the crawl page, and the
+ray tracer's cylinders scene (40 s, checksum 203247). Each step gets a cost
+scenario like `vi_index_cost`, with sizes or ratios leaving a factor of two
+on both sides.
+
+## Two smaller questions, answered 2026-12-04
+
+The owner's answers: yes to both. A fifth constant-time mark is fine (the
+Python bootstrap readers follow the PatLang tools, not the other way round),
+and a vec joins the registry only once it holds a heap value, since the
+collector is there to keep the heap tidy and a vec of ints can close no cycle.
+Steps 1 to 3 go ahead as far as keeping ints in registers proves feasible.
+
+- **Marking a word secret without memory.** `rt_modw_secret` allocates and
+  frees an 8-byte cell so the constant-time check sees the word as secret,
+  about 450 cycles of `mod_make(i, 2^k)`'s 1,920 and more next to other
+  branches. A primitive `ct_secret_word(x)`, giving x and marking it a
+  secret raw word, would remove it. It touches `ir.patlang`, `x64.patlang`,
+  `wasm.patlang`, the interpreter, `ct.patlang`, `bootstrap/ir_reader.py` and
+  `bootstrap/ir_wasm.py`, and the installed compiler must know it before the
+  runtime uses it. Is a fifth constant-time mark acceptable?
+- **Registering a vec lazily.** A vec can close a cycle only once it holds a
+  heap value, so it could join the registry then. Registration is about 820
+  of a vec's 2,870 cycles made and dropped, but the inline `vec_set` and
+  `vec_push` would then have to register on a heap store, which puts a
+  runtime call back on their path for heap values. Worth it only if vecs of
+  ints are made in large numbers; steps 1 and 2 above make the registration
+  itself cheaper anyway.

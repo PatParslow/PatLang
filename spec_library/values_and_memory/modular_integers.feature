@@ -68,5 +68,5 @@ Feature: integers modulo n (spec 1.14)
 
   Scenario: the moduli 2^63 and 2^64 cost about what the int ones do
     Given modints modulo 2^8 and 2^64, the moduli 2^62 and 2^64, and the bigints 2^64 and 2^64 + 1
-    When mod_modulus, mod_make, a bigint ordered against an int and two bigints compared for equality are each done thousands of times
-    Then mod_modulus modulo 2^64 costs at most four times modulo 2^8, mod_make to 2^64 at most four times to 2^62, the ordering no more than the equality, and each gives what it did
+    When mod_modulus, mod_make, a bigint ordered against an int and two short strings compared for equality are each done thousands of times
+    Then mod_modulus modulo 2^64 costs at most four times modulo 2^8, mod_make to 2^64 at most four times to 2^62, the ordering at most eight times the string equality, and each gives what it did

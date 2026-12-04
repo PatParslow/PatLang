@@ -75,6 +75,12 @@ it makes, and the interpreter makes it when it reads the function, so each
 evaluation costs about what copying a variable holding it does. Each was made
 from its digits, about 8,900 cycles, until 2026-12-03 (`vi_bigint_literal_cost`).
 
+Two bigints are equal when their signs and limbs are, a bigint's limbs having
+no leading zero limb, and a bigint never equals an int, being outside the int
+range: `==` of two bigints costs about what `==` of two short strings does,
+and of a bigint and an int less. Each went through the general comparison of
+reals, about 1,700 to 2,000 cycles, until 2026-12-03 (`vi_bigint_eq_cost`).
+
 ### 1.4 Operators are methods, and raise ordinary events
 
 An operator is a method of its left operand's class: `3 + 5` sends `+` to
