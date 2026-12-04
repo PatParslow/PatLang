@@ -38,7 +38,73 @@ never do:
    unknown, so `ctx + 16 + 8 * idx` is three generic operations with overflow
    tests and fallback calls.
 
-## Proposal, in three steps, each measured before the next
+## Measured before building step 1 (2026-12-04)
+
+Taking the kind of a parameter as known gains less than the cost table
+suggests, for three reasons:
+
+- **`+`, `-` and `*` never give a known int.** Each can overflow into a
+  bigint, so its result has kind 16 even when both operands are known ints
+  (`xv_write_kind`: only comparisons and bitwise operators are
+  machine-only). A loop of eight arithmetic operations on a parameter costs
+  the same, 22.7 cycles a round, whether the parameter is unknown or a known
+  int made by `word_or(k, 0)`. The gain is in comparisons alone: five
+  comparisons of two parameters cost 16.1 cycles a round unknown and 11.4
+  known.
+- **A loop counter is never a known int.** `let i = i + 1` gives kind 16, so
+  every `i < n` in every loop takes the generic path, whatever is known
+  about `n`.
+- **`==` on two bools is never machine-only.** `xv_wanted_kind` wants an int
+  for every operator but `not`, so comparing two known bools calls `op_eq`,
+  about 30 cycles a comparison.
+
+Two smaller findings:
+- `xv_assigned_operands` gives no flow bit to a parameter, so an operation
+  reading a parameter outside the block that last wrote it is never known.
+- The failure branch of a `require` rejoins the normal path in the IR (`jump`
+  after `rt_contract_failed`). The analysis would have to know that this call
+  never returns.
+
+Most of a helper's cost is the shape of the generated code. Every value goes
+through two memory words, every temporary is cleared with two instructions
+after use, and constants are stored to a slot before an operation reads
+them. `rt_class_index` is 2,064 lines of assembly, and its fast path runs
+about 120 instructions, most of them loads and stores.
+
+## Revised plan (agreed 2026-12-04): contracts and ranges
+
+The owner's answer to the measurements: kinds and ranges come from
+contracts, ensures included, and from ranges. This replaces steps 1 and 2
+below; step 3 (registers) follows once enough slots are known ints.
+
+0. **Two bools compared** with `==` or `!=` are machine-only when both are
+   known bools. Done 2026-12-04: a loop comparing two bools each round went
+   from 55 to 15 cycles a round. The runtime's own paths gained nothing
+   measurable (making and dropping a vec stays about 3,040 cycles, `[i, 2]`
+   about 1,170). Still to do: a flow bit for each parameter.
+1. **Facts from contracts.** A conjunct of a `require` gives facts about a
+   parameter on every path after the check: `value_class(p) == 2`, and
+   bounds such as `p >= c`, `p < c`, `p <= q`. An `ensure` gives the same
+   facts about a function's result at each call of it, found by name as in
+   step 2 below. The compiler tries to prove each clause from the function's
+   body, using its requires and its callees' ensures. A proven clause needs
+   no check. A clause it cannot prove stays checked at the `return` in every
+   build, as a cast, and the compiler warns that it is checked at run time,
+   so the author can tighten a `require` or the code. Every ensure a caller
+   relies on is therefore either proven or checked, and nothing unproven goes
+   unchecked (owner, 2026-12-04). `ensure value_class(r) == 2` stays the way
+   to say "an int, never a bigint".
+2. **Ranges.** Each slot known to be an int carries an interval, from
+   constants, contracts, `list_len` and similar functions (whose ensures
+   bound them), and loop tests (`while i < n`). An overflow test is dropped
+   from `+`, `-` or `*` when the result's interval fits in an int. The result
+   is then a known int, so `let i = i + 1` under `i < n` keeps `i` known when
+   `n` is a known int.
+3. **Registers**, as below.
+
+Each step is measured before the next, with the fixtures under "Measuring".
+
+## The first proposal, in three steps
 
 ### 1. Kinds from `require`
 

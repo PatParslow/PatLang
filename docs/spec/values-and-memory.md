@@ -865,7 +865,9 @@ requires. It is invisible to programs. The rules:
    slot unit on the other). A comparison, `band`, `bor`, `bxor`, `shl` or
    `shr` of two such ints is the machine operation alone, with no test of a
    type word and no call, and its result is a bool or an int, so a slot it
-   writes can be such a slot too. `+`, `-` and `*` of two such ints skip the
+   writes can be such a slot too. It knows an operand is a bool in the same
+   way, and `==` or `!=` of two such bools is also the machine comparison of
+   their data words. `+`, `-` and `*` of two such ints skip the
    tests and still call the operator's function on an overflow, `%` on a
    zero divisor and `/` when the quotient is not whole. A branch on a slot
    only ever holding unit, a bool or an int reads its data word alone
