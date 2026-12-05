@@ -872,11 +872,22 @@ requires. It is invisible to programs. The rules:
    since, the compiler knows `p` is an int. Such a test can be a `require`
    or `ensure` clause or a conjunct of one, since a failed clause never goes
    on, or the condition of an `if`. A call's result is any value, unless
-   the function called ensures it is an int (2.4): then, once the call's
-   unwinding test has let it go on, the compiler knows it is one.
-   `+`, `-` and `*` of two such ints skip the
+   every return of the function called gives an int (2.4): then, once the
+   call's unwinding test has let it go on, the compiler knows it is one,
+   between the bounds the callee's summary gives.
+
+   The compiler also knows bounds for such ints (`ranges.patlang`): an int
+   constant is itself, `word_and` with an operand of 0 or more is between 0
+   and that operand, and a comparison of two ints bounds each where it is
+   true or false, so under `i < n`, `n` any int, `i` is below the greatest
+   int. `+`, `-` and `*` of two such ints, and negation, whose result's
+   bounds fit in an int are the machine operation alone, with no overflow
+   test, and their result is again such an int: a counter `let i = i + 1`
+   under `i < n` stays one. Bounds a loop changes are widened to the least
+   or greatest int where the loop goes round. Other `+`, `-` and `*` of two
+   such ints skip the
    tests and still call the operator's function on an overflow, `%` on a
-   zero divisor and `/` when the quotient is not whole. A branch on a slot
+   zero divisor and `/` when the quotient is not whole (`rt_known_ranges`). A branch on a slot
    only ever holding unit, a bool or an int reads its data word alone
    (`x64.patlang`, `xv_kind_analysis`; `rt_known_ints`). In the
    allocator's helpers this took about a fifth off each call:
@@ -956,8 +967,9 @@ call that may give the mark has no unwind code.
   it.
 - An `ensure value_class(r) == 2`, or such a conjunct of an `ensure`, says a result is an int,
   never a bigint, and is checked in every build, the runtime's included. A function each of
-  whose returns comes after such a test has a result its callers know is an int (2.2 rule 5;
-  `xv_result_int`, part of the function's summary and so of its callers' cache keys). Where
+  whose returns gives a value known to be an int, after such a test or by the bounds of the
+  code before it, has a result its callers know is an int between those bounds (2.2 rule 5;
+  `xv_result_range`, part of the function's summary and so of its callers' cache keys). Where
   the compiler knows the value tested is an int already (a machine word, a proven fact, or
   such a call's result), the check is a jump. Otherwise it stays checked at run time and the
   build warns: `v2 warning: F: ensure value_class(r) == 2 is checked at run time`, so the

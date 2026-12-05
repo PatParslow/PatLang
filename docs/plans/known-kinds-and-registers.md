@@ -124,6 +124,29 @@ below; step 3 (registers) follows once enough slots are known ints.
    from `+`, `-` or `*` when the result's interval fits in an int. The result
    is then a known int, so `let i = i + 1` under `i < n` keeps `i` known when
    `n` is a known int.
+
+   Done 2026-12-05 (`ranges.patlang`), replacing the class facts: one
+   forward must analysis gives each slot certainly holding an int its
+   bounds, and each bool what holds where it is true or false. Back edges
+   widen. A function's summary carries its result's bounds, computed from
+   its body before ownership, without its callees' (that would need rounds
+   over the call graph). Measured, cycles a round:
+
+   | | before | after |
+   |---|---|---|
+   | `k * 3 - k + i` under `i < n` | 10.9 | 8.5 |
+   | `vec_new()` made and dropped | 3,140 | 3,030 |
+   | `[i, 2]` made and dropped | 1,140 | 1,000 |
+   | five comparisons of required ints | 11.4 | about 11 (noise) |
+
+   The analysis is linear in the length of a function whose ints are few
+   at a time (`rt_big_frame`, 3,000 to 12,000 `if`s: 0.46 s to 1.9 s). Its
+   cost grows as blocks times ints live at once: 2,000 ints live through
+   200 `if`s took 18.6 s, a quarter of that at half the size. A real
+   function has far fewer: the compiler's own build spent 99 s of CPU
+   generating code, against 129 s before (not under the same load), and
+   `rt_big_frame` builds uncached in the same 3 minutes. Dropping a variable's entry after its last use would
+   bound it by what is live.
 3. **Registers**, as below.
 
 Each step is measured before the next, with the fixtures under "Measuring".

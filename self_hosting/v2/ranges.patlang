@@ -1,0 +1,938 @@
+# v2 code generation: what is certain of each slot's value, as intervals
+# (docs/plans/known-kinds-and-registers.md, step 2; spec 2.2 rule 5).
+#
+# A forward must analysis over a function's blocks. At each point its state
+# says, for some slots, that the slot certainly holds an int, and between
+# which bounds: a map of entries [slot, lo, hi]. A slot with no entry may
+# hold anything. For some bool slots it also keeps what is certain wherever
+# the slot is true, and wherever it is false (imp: entries [slot, when_true,
+# when_false], each a map of refinements, or "none" when the slot can never
+# be that), which carries a comparison through the branches and joins of
+# `and`, `or` and `not` to the branch that tests it.
+#
+# Facts come from:
+# - an int constant, [c, c];
+# - a primitive giving a machine word, any int (word_and with a bound
+#   operand, between 0 and that bound);
+# - a bitwise operator of two ints, any int;
+# - +, - and * of two ints, and negation, where the result's bounds fit in
+#   an int; then the operation cannot overflow (fits), and code generation
+#   drops its overflow test;
+# - a test value_class(s) == 2, where it is true: s is an int;
+# - a comparison of two ints, where it is true or false: a < b bounds a by
+#   b's upper bound less 1, so a counter under `i < n`, n any int, can be
+#   added 1 to;
+# - a call of a function whose result is an int (callees: [name, lo, hi],
+#   from its summary), once the call's unwinding test lets it go on.
+#
+# Joins keep what both sides have, between the outer bounds. A join along a
+# back edge (to a block at or before the one it comes from) widens: a bound
+# that moved goes to the least or greatest int, so a loop settles at once.
+# Blocks no path reaches contribute nothing, and an edge whose refinements
+# cannot all hold (an empty interval) is not taken.
+#
+# A temporary is read once (ir_temps_read_once): after its read its entry is
+# dropped, so a function of thousands of statements carries only its live
+# ints through each join.
+
+make a function called xr_min returns v
+  return 0 - 9223372036854775807 - 1
+end
+
+make a function called xr_max returns v
+  return 9223372036854775807
+end
+
+make a function called xr_lesser takes a, b returns v
+  if a < b then
+    return a
+  end
+  return b
+end
+
+make a function called xr_greater takes a, b returns v
+  if a > b then
+    return a
+  end
+  return b
+end
+
+make a function called xr_fits takes lo, hi returns yes
+  return (lo >= xr_min()) and (hi <= xr_max())
+end
+
+# The entry for s in a map, or false.
+make a function called xr_map_get takes m, s returns e
+  let k = 0
+  while k < list_len(m) do
+    if m[k][0] == s then
+      return m[k]
+    end
+    let k = k + 1
+  end
+  return false
+end
+
+# The map without s.
+make a function called xr_map_remove takes m, s returns out
+  if m == "none" then
+    return m
+  end
+  if xr_map_get(m, s) == false then
+    return m
+  end
+  let out = []
+  let k = 0
+  while k < list_len(m) do
+    if m[k][0] != s then
+      let out = list_push(out, m[k])
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+# imp without what it says of s, and without s's own entry.
+make a function called xr_imp_kill takes imp, s returns out
+  let out = []
+  let k = 0
+  while k < list_len(imp) do
+    let e = imp[k]
+    if e[0] != s then
+      let out = list_push(out, [e[0], xr_map_remove(e[1], s), xr_map_remove(e[2], s)])
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+make a function called xr_imp_without_key takes imp, s returns out
+  let found = false
+  let k = 0
+  while k < list_len(imp) do
+    if imp[k][0] == s then
+      let found = true
+    end
+    let k = k + 1
+  end
+  if not found then
+    return imp
+  end
+  let out = []
+  let k = 0
+  while k < list_len(imp) do
+    if imp[k][0] != s then
+      let out = list_push(out, imp[k])
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+# What imp says holds where s is true (side 0) or false (side 1): a map, or
+# "none" when s can never be so.
+make a function called xr_imp_side takes imp, s, side returns m
+  let k = 0
+  while k < list_len(imp) do
+    if imp[k][0] == s then
+      return imp[k][1 + side]
+    end
+    let k = k + 1
+  end
+  return []
+end
+
+# A map r with each refinement of m applied: an entry's interval narrowed,
+# or added. "empty" when one would be empty.
+make a function called xr_meet takes r, m returns out
+  let out = r
+  let k = 0
+  while k < list_len(m) do
+    let s = m[k][0]
+    let lo = m[k][1]
+    let hi = m[k][2]
+    let found = false
+    let i = 0
+    while i < list_len(out) do
+      if out[i][0] == s then
+        let found = true
+        let lo = xr_greater(lo, out[i][1])
+        let hi = xr_lesser(hi, out[i][2])
+        if lo > hi then
+          return "empty"
+        end
+        let out = list_set(out, i, [s, lo, hi])
+      end
+      let i = i + 1
+    end
+    if not found then
+      if lo > hi then
+        return "empty"
+      end
+      let out = list_push(out, [s, lo, hi])
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+# [when_true, when_false] of a OP b, both ints with the bounds given.
+make a function called xr_compare takes op, a, alo, ahi, b, blo, bhi returns maps
+  if op == "<" then
+    return [[[a, alo, xr_lesser(ahi, bhi - 1)], [b, xr_greater(blo, alo + 1), bhi]], [[a, xr_greater(alo, blo), ahi], [b, blo, xr_lesser(bhi, ahi)]]]
+  end
+  if op == "<=" then
+    return [[[a, alo, xr_lesser(ahi, bhi)], [b, xr_greater(blo, alo), bhi]], [[a, xr_greater(alo, blo + 1), ahi], [b, blo, xr_lesser(bhi, ahi - 1)]]]
+  end
+  if op == ">" then
+    return [[[a, xr_greater(alo, blo + 1), ahi], [b, blo, xr_lesser(bhi, ahi - 1)]], [[a, alo, xr_lesser(ahi, bhi)], [b, xr_greater(blo, alo), bhi]]]
+  end
+  if op == ">=" then
+    return [[[a, xr_greater(alo, blo), ahi], [b, blo, xr_lesser(bhi, ahi)]], [[a, alo, xr_lesser(ahi, bhi - 1)], [b, xr_greater(blo, alo + 1), bhi]]]
+  end
+  let lo = xr_greater(alo, blo)
+  let hi = xr_lesser(ahi, bhi)
+  if op == "==" then
+    return [[[a, lo, hi], [b, lo, hi]], []]
+  end
+  if op == "!=" then
+    return [[], [[a, lo, hi], [b, lo, hi]]]
+  end
+  return [[], []]
+end
+
+# The bounds of a op b ([lo, hi]), for +, - and *.
+make a function called xr_arith takes op, alo, ahi, blo, bhi returns bounds
+  if op == "-" then
+    return [alo - bhi, ahi - blo]
+  end
+  if op == "*" then
+    let p1 = alo * blo
+    let p2 = alo * bhi
+    let p3 = ahi * blo
+    let p4 = ahi * bhi
+    return [xr_lesser(xr_lesser(p1, p2), xr_lesser(p3, p4)), xr_greater(xr_greater(p1, p2), xr_greater(p3, p4))]
+  end
+  return [alo + blo, ahi + bhi]
+end
+
+make a function called xr_is_plus takes op returns yes
+  return (op == "+") or (op == "a+") or (op == "q+")
+end
+
+# For each instruction of func:
+# [ops_int, fits, src_int, vc_int, ret]:
+# - ops_int: an op's or un's operands are each certainly an int;
+# - fits: a +, -, * or negation of ints whose result certainly fits in an
+#   int, so it cannot overflow;
+# - src_int: a copy's or move's source is certainly an int;
+# - vc_int: a value_class primitive's operand is certainly an int;
+# - ret: at a return reached, [lo, hi] when its value is certainly an int
+#   between them, false when not; 0 at an instruction not reached.
+# callees: [name, lo, hi] for each function called whose result is an int.
+# plus_events: whether int's + can be handled (then + can give anything).
+# at_call: a callee's result counts from the call itself, for a function
+# before the ownership stage, which has no unwinding tests (its result is
+# then an int or the unwinding mark, which goes on to the caller's).
+make a function called xv_range_facts takes func, callees, plus_events, at_call returns facts
+  require ir_well_formed(func, false) or ir_well_formed(func, true)
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let nslots = ir_fn_nslots(func)
+  let ops_int = vec_new()
+  let fits = vec_new()
+  let src_int = vec_new()
+  let vc_int = vec_new()
+  let ret = vec_new()
+  let i = 0
+  while i < n do
+    vec_push(ops_int, false)
+    vec_push(fits, false)
+    vec_push(src_int, false)
+    vec_push(vc_int, false)
+    vec_push(ret, 0)
+    let i = i + 1
+  end
+  let blocks = xv_flow_blocks(instrs)
+  let starts = blocks[0]
+  let succs = blocks[1]
+  let nb = vec_len(starts)
+  let in_r = vec_new()
+  let in_imp = vec_new()
+  let reached = vec_new()
+  let blk = 0
+  while blk < nb do
+    vec_push(in_r, [])
+    vec_push(in_imp, [])
+    vec_push(reached, blk == 0)
+    let blk = blk + 1
+  end
+  let is_temp = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_push(is_temp, s >= ir_fn_nparams(func))
+    let s = s + 1
+  end
+  let vars = ir_fn_vars(func)
+  let s = 0
+  while s < list_len(vars) do
+    vec_set(is_temp, vars[s], false)
+    let s = s + 1
+  end
+  # the block being walked: each slot's entry, valid when its stamp is the
+  # walk's (rst); touched, the slots given one. vst stamps the rest: vc_s,
+  # the slot whose value_class a temporary holds, plus 1, as that slot's
+  # version (ver) was; two, whether it holds the int 2; pend, a callee's
+  # index plus 1 while its result waits for its unwinding test.
+  let rst = xv_zeros(nslots)
+  let rlo = xv_zeros(nslots)
+  let rhi = xv_zeros(nslots)
+  let vst = xv_zeros(nslots)
+  let vc_s = xv_zeros(nslots)
+  let vc_v = xv_zeros(nslots)
+  let ver = xv_zeros(nslots)
+  let two = xv_zeros(nslots)
+  let pend = xv_zeros(nslots)
+  let ost = xv_zeros(nslots)
+  let scratch = [[xv_zeros(nslots), xv_zeros(nslots), xv_zeros(nslots)], [xv_zeros(nslots), xv_zeros(nslots), xv_zeros(nslots)], [xv_zeros(nslots), xv_zeros(nslots), xv_zeros(nslots)], vec_new()]
+  vec_push(scratch[3], 0)
+  let walk = 0
+  let record = false
+  let running = true
+  while running do
+    let changed = false
+    let blk = 0
+    while blk < nb do
+      if vec_get(reached, blk) then
+        let first = vec_get(starts, blk)
+        let last = n
+        if blk + 1 < nb then
+          let last = vec_get(starts, blk + 1)
+        end
+        let walk = walk + 1
+        let touched = vec_new()
+        let entry = vec_get(in_r, blk)
+        let k = 0
+        while k < list_len(entry) do
+          let es = entry[k][0]
+          vec_set(rst, es, walk)
+          vec_set(rlo, es, entry[k][1])
+          vec_set(rhi, es, entry[k][2])
+          vec_push(touched, es)
+          let k = k + 1
+        end
+        let imp = vec_get(in_imp, blk)
+        let j = first
+        while j < last do
+          let ins = instrs[j]
+          let op = ins[0]
+          if record then
+            if (op == "op") or (op == "un") then
+              let all = true
+              let ops = xv_operands(ins)
+              let k = 0
+              while k < list_len(ops) do
+                if vec_get(rst, ops[k]) != walk then
+                  let all = false
+                end
+                let k = k + 1
+              end
+              vec_set(ops_int, j, all)
+            elif (op == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) then
+              vec_set(vc_int, j, vec_get(rst, ins[3][0]) == walk)
+            elif (op == "copy") or (op == "move") then
+              vec_set(src_int, j, vec_get(rst, ins[2]) == walk)
+            elif op == "return" then
+              let rs = ins[1]
+              if vec_get(rst, rs) == walk then
+                vec_set(ret, j, [vec_get(rlo, rs), vec_get(rhi, rs)])
+              else
+                vec_set(ret, j, false)
+              end
+            end
+          end
+          if (op == "clear") or xv_writes_slot(op) then
+            let d = ins[1]
+            let has = false
+            let lo = 0
+            let hi = 0
+            let timp = []
+            let fimp = []
+            let has_imp = false
+            let pending = 0
+            if op == "const" then
+              if ins[2] == "int" then
+                let c = int_from_text(ins[3])
+                if value_class(c) == 2 then
+                  let has = true
+                  let lo = c
+                  let hi = c
+                end
+              elif ins[2] == "bool" then
+                let has_imp = true
+                if ins[3] == "0" then
+                  let timp = "none"
+                else
+                  let fimp = "none"
+                end
+              end
+            elif op == "prim" then
+              if xv_write_kind(ins, [], false) == 4 then
+                let has = true
+                let lo = xr_min()
+                let hi = xr_max()
+                if (ins[2] == "word_and") and (list_len(ins[3]) == 2) then
+                  let k = 0
+                  while k < 2 do
+                    let a = ins[3][k]
+                    if (vec_get(rst, a) == walk) and (vec_get(rlo, a) >= 0) then
+                      let lo = 0
+                      let hi = xr_lesser(hi, vec_get(rhi, a))
+                    end
+                    let k = k + 1
+                  end
+                end
+              end
+            elif (op == "op") and (vec_get(rst, ins[3]) == walk) and (vec_get(rst, ins[4]) == walk) then
+              let a = ins[3]
+              let b = ins[4]
+              let alo = vec_get(rlo, a)
+              let ahi = vec_get(rhi, a)
+              let blo = vec_get(rlo, b)
+              let bhi = vec_get(rhi, b)
+              if xv_is_cmp(ins[2]) then
+                let pa = xr_vc_slot(vst, vc_s, vc_v, ver, walk, a)
+                let pb = xr_vc_slot(vst, vc_s, vc_v, ver, walk, b)
+                if (ins[2] == "==") and (pa > 0) and (xv_stamped(vst, two, walk, b) > 0) then
+                  let has_imp = true
+                  let timp = xr_class_map(rst, walk, pa - 1)
+                elif (ins[2] == "==") and (pb > 0) and (xv_stamped(vst, two, walk, a) > 0) then
+                  let has_imp = true
+                  let timp = xr_class_map(rst, walk, pb - 1)
+                elif a != b then
+                  let maps = xr_compare(ins[2], a, alo, ahi, b, blo, bhi)
+                  let has_imp = true
+                  let timp = maps[0]
+                  let fimp = maps[1]
+                end
+              elif xv_op_machine_only(ins[2]) then
+                let has = true
+                let lo = xr_min()
+                let hi = xr_max()
+                if ins[2] == "band" then
+                  if alo >= 0 then
+                    let lo = 0
+                    let hi = ahi
+                  end
+                  if blo >= 0 then
+                    let lo = 0
+                    let hi = xr_lesser(hi, bhi)
+                  end
+                end
+              elif (xr_is_plus(ins[2]) and (not (plus_events and (ins[2] != "q+")))) or (ins[2] == "-") or (ins[2] == "*") then
+                let bounds = xr_arith(ins[2], alo, ahi, blo, bhi)
+                if xr_fits(bounds[0], bounds[1]) then
+                  let has = true
+                  let lo = bounds[0]
+                  let hi = bounds[1]
+                  if record then
+                    vec_set(fits, j, true)
+                  end
+                end
+              end
+            elif (op == "op") and xv_is_cmp(ins[2]) and (ins[2] == "==") then
+              # value_class(s) == 2 where only the test's temporaries are known
+              let pa = xr_vc_slot(vst, vc_s, vc_v, ver, walk, ins[3])
+              let pb = xr_vc_slot(vst, vc_s, vc_v, ver, walk, ins[4])
+              if (pa > 0) and (xv_stamped(vst, two, walk, ins[4]) > 0) then
+                let has_imp = true
+                let timp = xr_class_map(rst, walk, pa - 1)
+              elif (pb > 0) and (xv_stamped(vst, two, walk, ins[3]) > 0) then
+                let has_imp = true
+                let timp = xr_class_map(rst, walk, pb - 1)
+              end
+            elif op == "un" then
+              let a = ins[3]
+              if ins[2] == "not" then
+                let k = 0
+                while k < list_len(imp) do
+                  if imp[k][0] == a then
+                    let has_imp = true
+                    let timp = imp[k][2]
+                    let fimp = imp[k][1]
+                  end
+                  let k = k + 1
+                end
+              elif vec_get(rst, a) == walk then
+                if ins[2] == "bnot" then
+                  let has = true
+                  let lo = xr_min()
+                  let hi = xr_max()
+                elif (ins[2] == "-") and (vec_get(rlo, a) > xr_min()) then
+                  let has = true
+                  let lo = 0 - vec_get(rhi, a)
+                  let hi = 0 - vec_get(rlo, a)
+                  if record then
+                    vec_set(fits, j, true)
+                  end
+                end
+              end
+            elif (op == "copy") or (op == "move") or (op == "take") then
+              let src = ins[2]
+              if vec_get(rst, src) == walk then
+                let has = true
+                let lo = vec_get(rlo, src)
+                let hi = vec_get(rhi, src)
+              end
+              let k = 0
+              while k < list_len(imp) do
+                if imp[k][0] == src then
+                  let has_imp = true
+                  let timp = imp[k][1]
+                  let fimp = imp[k][2]
+                end
+                let k = k + 1
+              end
+              let pending = xv_stamped(vst, pend, walk, src)
+            elif op == "call" then
+              let ci = xr_callee(callees, ins[2])
+              if ci >= 0 then
+                if at_call then
+                  let has = true
+                  let lo = callees[ci][1]
+                  let hi = callees[ci][2]
+                else
+                  let pending = ci + 1
+                end
+              end
+            end
+            vec_set(rst, d, 0)
+            let imp = xr_imp_kill(imp, d)
+            vec_set(ver, d, vec_get(ver, d) + 1)
+            if has then
+              vec_set(rst, d, walk)
+              vec_set(rlo, d, lo)
+              vec_set(rhi, d, hi)
+              vec_push(touched, d)
+            end
+            if has_imp then
+              let timp = xr_map_remove(timp, d)
+              let fimp = xr_map_remove(fimp, d)
+              let imp = list_push(imp, [d, timp, fimp])
+            end
+            vec_set(vst, d, walk)
+            vec_set(vc_s, d, 0)
+            if (op == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) and (ins[3][0] != d) then
+              vec_set(vc_s, d, ins[3][0] + 1)
+              vec_set(vc_v, d, vec_get(ver, ins[3][0]))
+            end
+            let is_two = 0
+            if (op == "const") and (ins[2] == "int") and (ins[3] == "2") then
+              let is_two = 1
+            end
+            vec_set(two, d, is_two)
+            vec_set(pend, d, pending)
+            if (op == "move") or (op == "take") then
+              let src = ins[2]
+              vec_set(rst, src, 0)
+              let imp = xr_imp_kill(imp, src)
+              vec_set(ver, src, vec_get(ver, src) + 1)
+              vec_set(vst, src, walk)
+              vec_set(vc_s, src, 0)
+              vec_set(two, src, 0)
+              vec_set(pend, src, 0)
+            end
+          end
+          # a temporary read here can tell nothing more; the block's last
+          # instruction drops its reads once its edges are worked out
+          if j < last - 1 then
+            let reads = ir_reads(ins)
+            let k = 0
+            while k < list_len(reads) do
+              let t = reads[k]
+              if vec_get(is_temp, t) and (not (xv_writes_slot(op) and (ins[1] == t))) then
+                vec_set(rst, t, 0)
+                let imp = xr_imp_without_key(imp, t)
+              end
+              let k = k + 1
+            end
+          end
+          let j = j + 1
+        end
+        if not record then
+          let tail = instrs[last - 1]
+          # the state leaving the block, as a map
+          let out = []
+          let k = 0
+          while k < vec_len(touched) do
+            let ts = vec_get(touched, k)
+            if (vec_get(rst, ts) == walk) and (vec_get(ost, ts) != walk) then
+              vec_set(ost, ts, walk)
+              let out = list_push(out, [ts, vec_get(rlo, ts), vec_get(rhi, ts)])
+            end
+            let k = k + 1
+          end
+          let imp_after = imp
+          let reads = ir_reads(tail)
+          let k = 0
+          while k < list_len(reads) do
+            if vec_get(is_temp, reads[k]) then
+              let imp_after = xr_imp_without_key(imp_after, reads[k])
+            end
+            let k = k + 1
+          end
+          let targets = vec_get(succs, blk)
+          let e = 0
+          while e < list_len(targets) do
+            let out_r = out
+            if tail[0] == "branch" then
+              let m = xr_imp_side(imp, tail[1], e)
+              if m == "none" then
+                let out_r = "empty"
+              else
+                let out_r = xr_meet(out, m)
+              end
+            end
+            if (tail[0] == "unwound") and (e == 1) and (xv_stamped(vst, pend, walk, tail[1]) > 0) then
+              let ce = callees[xv_stamped(vst, pend, walk, tail[1]) - 1]
+              let out_r = xr_meet(out, [[tail[1], ce[1], ce[2]]])
+            end
+            if out_r != "empty" then
+              if xr_join(in_r, in_imp, reached, targets[e], out_r, imp_after, targets[e] <= blk, scratch) then
+                let changed = true
+              end
+            end
+            let e = e + 1
+          end
+        end
+      end
+      let blk = blk + 1
+    end
+    if record then
+      let running = false
+    elif not changed then
+      let record = true
+    end
+  end
+  ensure (vec_len(ops_int) == n) and (vec_len(fits) == n) and (vec_len(ret) == n)
+  return [ops_int, fits, src_int, vc_int, ret]
+end
+
+# The slot whose value_class slot s holds, plus 1, if s holds one and that
+# slot has not been written since; 0 otherwise.
+make a function called xr_vc_slot takes vst, vc_s, vc_v, ver, walk, s returns t1
+  let t1 = xv_stamped(vst, vc_s, walk, s)
+  if t1 == 0 then
+    return 0
+  end
+  if vec_get(ver, t1 - 1) != vec_get(vc_v, s) then
+    return 0
+  end
+  return t1
+end
+
+# Where value_class(s) == 2 holds: s is an int, unless already known one.
+make a function called xr_class_map takes rst, walk, s returns m
+  if vec_get(rst, s) == walk then
+    return []
+  end
+  return [[s, xr_min(), xr_max()]]
+end
+
+make a function called xr_callee takes callees, name returns at
+  let k = 0
+  while k < list_len(callees) do
+    if callees[k][0] == name then
+      return k
+    end
+    let k = k + 1
+  end
+  return 0 - 1
+end
+
+# The interval of a and b's hull, widened along a back edge: a bound that
+# moved goes to the least or greatest int.
+make a function called xr_hull takes olo, ohi, nlo, nhi, widen returns bounds
+  let lo = xr_lesser(olo, nlo)
+  let hi = xr_greater(ohi, nhi)
+  if widen and (lo < olo) then
+    let lo = xr_min()
+  end
+  if widen and (hi > ohi) then
+    let hi = xr_max()
+  end
+  return [lo, hi]
+end
+
+# Joins a path's state (r, imp) into block t's entry state. Whether it
+# changed. scratch: three indexes of slots to bounds, each [stamps, lows,
+# highs] (the path's state, the old entry state, the joined one), and a
+# counter whose value marks the entries of this join.
+make a function called xr_join takes in_r, in_imp, reached, t, r, imp, widen, scratch returns changed
+  if not vec_get(reached, t) then
+    vec_set(reached, t, true)
+    vec_set(in_r, t, r)
+    vec_set(in_imp, t, imp)
+    return true
+  end
+  let old = vec_get(in_r, t)
+  let old_imp = vec_get(in_imp, t)
+  let w = vec_get(scratch[3], 0) + 1
+  vec_set(scratch[3], 0, w)
+  let pi = scratch[0]
+  let oi = scratch[1]
+  let ji = scratch[2]
+  xr_index(pi, r, w)
+  xr_index(oi, old, w)
+  let same = true
+  let joined = []
+  let k = 0
+  while k < list_len(old) do
+    let s = old[k][0]
+    if vec_get(pi[0], s) == w then
+      let bounds = xr_hull(old[k][1], old[k][2], vec_get(pi[1], s), vec_get(pi[2], s), widen)
+      let joined = list_push(joined, [s, bounds[0], bounds[1]])
+      if (bounds[0] != old[k][1]) or (bounds[1] != old[k][2]) then
+        let same = false
+      end
+    else
+      let same = false
+    end
+    let k = k + 1
+  end
+  xr_index(ji, joined, w)
+  let keys = []
+  let k = 0
+  while k < list_len(old_imp) do
+    let keys = list_push(keys, old_imp[k][0])
+    let k = k + 1
+  end
+  let k = 0
+  while k < list_len(imp) do
+    if not v2_contains(keys, imp[k][0]) then
+      let keys = list_push(keys, imp[k][0])
+    end
+    let k = k + 1
+  end
+  let new_imp = []
+  let k = 0
+  while k < list_len(keys) do
+    let b = keys[k]
+    let mt = xr_join_side(old, xr_imp_side(old_imp, b, 0), r, xr_imp_side(imp, b, 0), widen, pi, oi, ji, w)
+    let mf = xr_join_side(old, xr_imp_side(old_imp, b, 1), r, xr_imp_side(imp, b, 1), widen, pi, oi, ji, w)
+    let empty_t = (mt != "none") and (list_len(mt) == 0)
+    let empty_f = (mf != "none") and (list_len(mf) == 0)
+    if not (empty_t and empty_f) then
+      let new_imp = list_push(new_imp, [b, mt, mf])
+    end
+    let k = k + 1
+  end
+  if same and xr_same_imp(old_imp, new_imp) then
+    return false
+  end
+  vec_set(in_r, t, joined)
+  vec_set(in_imp, t, new_imp)
+  return true
+end
+
+# Marks each entry of map m in index ix ([stamps, lows, highs]) with w.
+make a function called xr_index takes ix, m, w returns done
+  let k = 0
+  while k < list_len(m) do
+    vec_set(ix[0], m[k][0], w)
+    vec_set(ix[1], m[k][0], m[k][1])
+    vec_set(ix[2], m[k][0], m[k][2])
+    let k = k + 1
+  end
+  return true
+end
+
+# Slot s's bounds in index ix, or false.
+make a function called xr_at takes ix, w, s returns e
+  if vec_get(ix[0], s) != w then
+    return false
+  end
+  return [s, vec_get(ix[1], s), vec_get(ix[2], s)]
+end
+
+# Whether bounds lo..hi say more of s than the joined state does.
+make a function called xr_tighter takes ji, w, s, lo, hi returns yes
+  if vec_get(ji[0], s) != w then
+    return true
+  end
+  return (lo > vec_get(ji[1], s)) or (hi < vec_get(ji[2], s))
+end
+
+# One side of a bool's entry at a join: what holds where it is so, on
+# either path (the old entry state old with map mo, the path's state r with
+# mn), kept where it says more than the joined state.
+make a function called xr_join_side takes old, mo, r, mn, widen, pi, oi, ji, w returns m
+  if (mo == "none") and (mn == "none") then
+    return "none"
+  end
+  let out = []
+  if (mo == "none") or (mn == "none") then
+    # a side that can never be so holds everything: the other path's state,
+    # narrowed by its map, says what holds
+    let base = r
+    let refine = mn
+    if mn == "none" then
+      let base = old
+      let refine = mo
+    end
+    let k = 0
+    while k < list_len(base) do
+      let e = base[k]
+      let lo = e[1]
+      let hi = e[2]
+      let f = xr_map_get(refine, e[0])
+      if f != false then
+        let lo = xr_greater(lo, f[1])
+        let hi = xr_lesser(hi, f[2])
+      end
+      if lo > hi then
+        return "none"
+      end
+      if xr_tighter(ji, w, e[0], lo, hi) then
+        let out = list_push(out, [e[0], lo, hi])
+      end
+      let k = k + 1
+    end
+    let bi = pi
+    if mn == "none" then
+      let bi = oi
+    end
+    let k = 0
+    while k < list_len(refine) do
+      let f = refine[k]
+      if xr_at(bi, w, f[0]) == false then
+        if f[1] > f[2] then
+          return "none"
+        end
+        if xr_tighter(ji, w, f[0], f[1], f[2]) then
+          let out = list_push(out, f)
+        end
+      end
+      let k = k + 1
+    end
+    return out
+  end
+  # both paths can be so: a slot either map refines, an int on both
+  let slots = []
+  let k = 0
+  while k < list_len(mo) do
+    let slots = list_push(slots, mo[k][0])
+    let k = k + 1
+  end
+  let k = 0
+  while k < list_len(mn) do
+    if not v2_contains(slots, mn[k][0]) then
+      let slots = list_push(slots, mn[k][0])
+    end
+    let k = k + 1
+  end
+  let k = 0
+  while k < list_len(slots) do
+    let s = slots[k]
+    let vo = xr_side_value(xr_at(oi, w, s), xr_map_get(mo, s))
+    let vn = xr_side_value(xr_at(pi, w, s), xr_map_get(mn, s))
+    if (vo != false) and (vn != false) then
+      let bounds = xr_hull(vo[0], vo[1], vn[0], vn[1], widen)
+      if xr_tighter(ji, w, s, bounds[0], bounds[1]) then
+        let out = list_push(out, [s, bounds[0], bounds[1]])
+      end
+    end
+    let k = k + 1
+  end
+  return out
+end
+
+# A slot's interval on one path: its state entry e narrowed by the
+# refinement f; false when neither says it is an int.
+make a function called xr_side_value takes e, f returns v
+  if (e == false) and (f == false) then
+    return false
+  end
+  if e == false then
+    return [f[1], f[2]]
+  end
+  if f == false then
+    return [e[1], e[2]]
+  end
+  return [xr_greater(e[1], f[1]), xr_lesser(e[2], f[2])]
+end
+
+make a function called xr_same_imp takes a, b returns yes
+  if list_len(a) != list_len(b) then
+    return false
+  end
+  let k = 0
+  while k < list_len(a) do
+    if a[k][0] != b[k][0] then
+      return false
+    end
+    if not (xr_same_map(a[k][1], b[k][1]) and xr_same_map(a[k][2], b[k][2])) then
+      return false
+    end
+    let k = k + 1
+  end
+  return true
+end
+
+make a function called xr_same_map takes a, b returns yes
+  if (a == "none") or (b == "none") then
+    return (a == "none") and (b == "none")
+  end
+  if list_len(a) != list_len(b) then
+    return false
+  end
+  let k = 0
+  while k < list_len(a) do
+    if (a[k][0] != b[k][0]) or (a[k][1] != b[k][1]) or (a[k][2] != b[k][2]) then
+      return false
+    end
+    let k = k + 1
+  end
+  return true
+end
+
+# A function's result, as lowered (before the ownership stage): [lo, hi]
+# when every return reached gives an int between them, and it has one,
+# false otherwise. A return of a failed clause's result never goes on and
+# does not count. Callers take it as an int (xv_kind_analysis): each fact
+# it rests on was proven, or tested by a check that stays.
+make a function called xv_result_range takes func, plus_events returns bounds
+  require ir_well_formed(func, false)
+  let instrs = ir_fn_instrs(func)
+  let rf = xv_range_facts(func, [], plus_events, true)
+  let ret = rf[4]
+  let lo = 0
+  let hi = 0
+  let seen = false
+  let i = 0
+  while i < list_len(instrs) do
+    let ins = instrs[i]
+    if (ins[0] == "return") and (vec_get(ret, i) != 0) then
+      let failed = (i > 0) and (instrs[i - 1][0] == "call") and (instrs[i - 1][1] == ins[1]) and (instrs[i - 1][2] == "rt_contract_failed")
+      if not failed then
+        let b = vec_get(ret, i)
+        if b == false then
+          return false
+        end
+        if seen then
+          let lo = xr_lesser(lo, b[0])
+          let hi = xr_greater(hi, b[1])
+        else
+          let lo = b[0]
+          let hi = b[1]
+          let seen = true
+        end
+      end
+    end
+    let i = i + 1
+  end
+  if not seen then
+    return false
+  end
+  return [lo, hi]
+end
