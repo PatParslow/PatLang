@@ -35,7 +35,8 @@ So either works from any directory; the commands below are written from the root
   `py -3 bootstrap/ir_reader.py bootstrap/v2_compiler.ir self_hosting/build/v2.exe`
 * Compile: `self_hosting/build/v2.exe SRC.patlang OUT.exe [--workers N]`; also
   `OUT.ir --ir`, `OUT.wasm --wasm`, and `SRC --constant-time`. `--check-runtime` also checks
-  the runtime's `ensure` clauses, which a build leaves out by default (spec 2.4).
+  the runtime's `ensure` clauses, which a build leaves out by default, and shows the runtime's
+  warnings of int ensures it could not prove (spec 2.4; `value_class(r) == 2` is always checked).
 * Linux: `v2.exe SRC.patlang OUT --linux` builds a static Linux executable (a PIE, no
   libc: `runtime/os_linux.patlang` by system calls, `lib/x64_elf_link.patlang`); a
   compiler built so runs on Linux and builds for Linux by default (`--windows` for a

@@ -867,11 +867,14 @@ requires. It is invisible to programs. The rules:
    type word and no call, and its result is a bool or an int, so a slot it
    writes can be such a slot too. It knows an operand is a bool in the same
    way, and `==` or `!=` of two such bools is also the machine comparison of
-   their data words. A parameter is any value, but where a test
+   their data words. A parameter or a local is any value, but where a test
    `value_class(p) == 2` has held on every path and nothing has written `p`
    since, the compiler knows `p` is an int. Such a test can be a `require`
-   clause or a conjunct of one, since a failed clause never goes on, or the
-   condition of an `if`. `+`, `-` and `*` of two such ints skip the
+   or `ensure` clause or a conjunct of one, since a failed clause never goes
+   on, or the condition of an `if`. A call's result is any value, unless
+   the function called ensures it is an int (2.4): then, once the call's
+   unwinding test has let it go on, the compiler knows it is one.
+   `+`, `-` and `*` of two such ints skip the
    tests and still call the operator's function on an overflow, `%` on a
    zero divisor and `/` when the quotient is not whole. A branch on a slot
    only ever holding unit, a bool or an int reads its data word alone
@@ -951,6 +954,17 @@ call that may give the mark has no unwind code.
 - That policy is one setting, `v2_contracts_checked` in `contracts.patlang`, read in one place,
   the lowering of a clause. No contract and no other part of the compiler or runtime depends on
   it.
+- An `ensure value_class(r) == 2`, or such a conjunct of an `ensure`, says a result is an int,
+  never a bigint, and is checked in every build, the runtime's included. A function each of
+  whose returns comes after such a test has a result its callers know is an int (2.2 rule 5;
+  `xv_result_int`, part of the function's summary and so of its callers' cache keys). Where
+  the compiler knows the value tested is an int already (a machine word, a proven fact, or
+  such a call's result), the check is a jump. Otherwise it stays checked at run time and the
+  build warns: `v2 warning: F: ensure value_class(r) == 2 is checked at run time`, so the
+  author can tighten a `require` or the code. A clause a caller relies on is thus always
+  proven or checked. The runtime's warnings are shown with `--check-runtime`; a build of a
+  small program reaches 86 such clauses in the runtime, of which 26 are proven
+  (`rt_known_ensures`).
 
 ### 2.5 Compiler structure
 

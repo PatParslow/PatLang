@@ -100,6 +100,13 @@ adding a file that breaks it, seeing it fail, and deleting the file.
   followed as if `v` were a modint, and spreads to everything it calls: a bytes
   branch in `index_get` made it report 120 places. Mark what depends on a
   block's use, not its contents, with `ct_public`.
+- **A change to a compiler analysis** (`x64.patlang`, `own.patlang`, `lower.patlang`,
+  `jobs.patlang`): build `self_hosting/v2/spec/fixtures/rt_big_frame.patlang` with a trial
+  compiler (about 3 minutes uncached). Its `__main` has 30,000 instructions and its
+  `__register` 9,000. State kept per slot in a list searched or copied at each instruction
+  (a map of temporaries, or one only a clear empties, and before ownership nothing does)
+  is quadratic there: such a summary ran for over ten minutes on `__main`, found by the
+  gates two hours into a run. Keep per-slot state in vectors indexed by slot.
 - **A spec runner, run as the gates run it:** interpreted, one feature file at a
   time, with `PATLANG_SPEC_OUT` set to a fresh directory, from a checkout with no
   `build` directories. Scratch paths come from `spec_out()`; the package specs

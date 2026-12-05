@@ -101,8 +101,23 @@ below; step 3 (registers) follows once enough slots are known ints.
    call cycle rt_stop, rt_contract_failed, rt_stop still counts as stopping.
    Five comparisons of two required-int parameters went from 18.6 to 13.7
    cycles a round, the same as for known ints. The allocator and the vec
-   and list costs did not change: their arithmetic waits on ranges. Still
-   to do: ensures, proven or kept checked with a warning.
+   and list costs did not change: their arithmetic waits on ranges.
+
+   The ensure half was done 2026-12-04. The class facts follow any slot a
+   `value_class` tests, and the slots a function returns. A function each
+   of whose returns comes after `value_class(r) == 2` has an int result
+   (`xv_result_int`, in its summary, so its callers' cache keys change
+   with it). A call of it gives a known int once its unwinding test lets
+   it go on. An ensure's `value_class(X) == 2` conjuncts are checked in
+   every build, the runtime's included. A check the compiler can prove is
+   a jump. One it cannot prove stays checked and warns, the runtime's only
+   with `--check-runtime`. A small program reaches 86 such clauses in the
+   runtime: 26 proven, 60 checked, in 42 functions. The summaries take
+   about 5 s of the compiler's own build on one core, spread over the
+   workers. `[i, 2]` made and dropped went from about 1,190 to 1,130
+   cycles; a vec and the parameter comparisons did not change. Ranges
+   (step 2) should prove most of the 60, since their arithmetic is what
+   leaves them unproven.
 2. **Ranges.** Each slot known to be an int carries an interval, from
    constants, contracts, `list_len` and similar functions (whose ensures
    bound them), and loop tests (`while i < n`). An overflow test is dropped

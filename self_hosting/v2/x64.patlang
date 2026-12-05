@@ -2157,32 +2157,89 @@ make a function called xv_imp_kill takes imp, mask returns out
   return out
 end
 
-# For each instruction, a word whose bit p (p < 62, a parameter) says the
-# parameter is certainly an int there: on every path to it a test
-# value_class(p) == 2 held and nothing wrote p since. This is what a
-# require of the test establishes, since a failed clause never goes on
-# (lower.patlang, lw_contract), and what an if on it establishes in its
-# branch.
+# The slots the class facts follow (xv_class_facts): for each slot, its bit
+# plus 1, or 0. They are the slots value_class tests, the results of calls
+# of int_callees, with with_returns the slots returned, and copies of those;
+# 62 at most, in the order met.
+make a function called xv_class_tracked takes func, int_callees, with_returns returns track
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let track = vec_new()
+  let s = 0
+  while s < ir_fn_nslots(func) do
+    vec_push(track, 0)
+    let s = s + 1
+  end
+  let count = 0
+  let i = 0
+  while i < n do
+    let ins = instrs[i]
+    let t = 0 - 1
+    if (ins[0] == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) then
+      let t = ins[3][0]
+    elif with_returns and (ins[0] == "return") then
+      let t = ins[1]
+    elif (ins[0] == "call") and v2_contains(int_callees, ins[2]) then
+      let t = ins[1]
+    end
+    if (t >= 0) and (count < 62) and (vec_get(track, t) == 0) then
+      let count = count + 1
+      vec_set(track, t, count)
+    end
+    let i = i + 1
+  end
+  let grew = true
+  while grew and (count < 62) do
+    let grew = false
+    let i = 0
+    while i < n do
+      let ins = instrs[i]
+      if ((ins[0] == "copy") or (ins[0] == "move")) and (vec_get(track, ins[2]) > 0) and (vec_get(track, ins[1]) == 0) and (count < 62) then
+        let count = count + 1
+        vec_set(track, ins[1], count)
+        let grew = true
+      end
+      let i = i + 1
+    end
+  end
+  ensure vec_len(track) == ir_fn_nslots(func)
+  return track
+end
+
+# For each instruction, a word whose bit b says the slot tracked with bit b
+# (xv_class_tracked) certainly holds an int there: on every path to it a
+# test value_class(s) == 2 held, or a call of a function whose result is
+# an int (int_callees, xv_result_int) wrote s and its unwinding test let it
+# go on, or a copy of such a slot, and nothing wrote s since. This is what
+# a require or an ensure of the test establishes, since a failed clause
+# never goes on (lower.patlang, lw_contract), and what an if on it
+# establishes in its branch.
 #
 # A must analysis over blocks. Its state: known, the bits certain here; and
 # imp, for some bool slots b, the further bits certain wherever b is true
 # (all of them when b holds false), which carries a test through the
 # branches and joins of `and` and `or`.
-make a function called xv_class_facts takes func returns facts
-  require ir_well_formed(func, true)
+make a function called xv_class_facts takes func, track, int_callees returns facts
+  # before the ownership stage (xv_result_int) or after it (xv_kind_analysis)
+  require (ir_well_formed(func, false) or ir_well_formed(func, true)) and (vec_len(track) == ir_fn_nslots(func))
   let instrs = ir_fn_instrs(func)
   let n = list_len(instrs)
-  let np = ir_fn_nparams(func)
-  if np > 62 then
-    let np = 62
-  end
+  # an instruction no path reaches has every fact
   let facts = vec_new()
   let i = 0
   while i < n do
-    vec_push(facts, 0)
+    vec_push(facts, 0 - 1)
     let i = i + 1
   end
-  if np == 0 then
+  let any = false
+  let s = 0
+  while s < vec_len(track) do
+    if vec_get(track, s) > 0 then
+      let any = true
+    end
+    let s = s + 1
+  end
+  if not any then
     ensure vec_len(facts) == n
     return facts
   end
@@ -2200,6 +2257,37 @@ make a function called xv_class_facts takes func returns facts
     vec_push(reached, blk == 0)
     let blk = blk + 1
   end
+  # what the block being walked has put in its temporaries, by slot, each
+  # entry valid when its stamp is the walk's (xv_stamped): vc_s, the slot
+  # whose value_class it holds, plus 1, as that slot's version vc_v was;
+  # two, whether it holds the int 2; pend, whether it holds an int
+  # callee's result, an int once its unwinding test lets it go on. ver
+  # counts each slot's writes. Indexed, not searched: a function of
+  # thousands of calls has thousands of temporaries in one block.
+  let nslots = ir_fn_nslots(func)
+  let stamp = xv_zeros(nslots)
+  let vc_s = xv_zeros(nslots)
+  let vc_v = xv_zeros(nslots)
+  let two = xv_zeros(nslots)
+  let pend = xv_zeros(nslots)
+  let ver = xv_zeros(nslots)
+  # a temporary is read once (ir_temps_read_once): after that read, what
+  # imp says of it can tell nothing more, and is dropped. Before the
+  # ownership stage nothing clears a temporary, so a program of thousands of
+  # `if false` would otherwise carry thousands of entries through every join.
+  let is_temp = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_push(is_temp, s >= ir_fn_nparams(func))
+    let s = s + 1
+  end
+  let vars = ir_fn_vars(func)
+  let s = 0
+  while s < list_len(vars) do
+    vec_set(is_temp, vars[s], false)
+    let s = s + 1
+  end
+  let walk = 0
   let changed = true
   while changed do
     let changed = false
@@ -2213,11 +2301,7 @@ make a function called xv_class_facts takes func returns facts
         end
         let known = vec_get(in_known, blk)
         let imp = vec_get(in_imp, blk)
-        # what this block's temporaries hold: vc, slots holding
-        # value_class of a parameter (pairs [slot, p + 1]); two, slots
-        # holding the int 2
-        let vc = vec_new()
-        let two = vec_new()
+        let walk = walk + 1
         let j = first
         while j < last do
           let ins = instrs[j]
@@ -2226,46 +2310,75 @@ make a function called xv_class_facts takes func returns facts
           if (op == "clear") or xv_writes_slot(op) then
             let d = ins[1]
             let w = 0
+            let carry = false
+            let pending = 0
             if (op == "const") and (ins[2] == "bool") and (ins[3] == "0") then
               let w = 0 - 1
             elif (op == "op") and (ins[2] == "==") then
-              let pa = xv_imp_get(vc, ins[3])
-              let pc = xv_imp_get(vc, ins[4])
-              if (pa > 0) and (xv_imp_get(two, ins[4]) > 0) then
+              let pa = xv_vc_bit(stamp, vc_s, vc_v, ver, track, walk, ins[3])
+              let pc = xv_vc_bit(stamp, vc_s, vc_v, ver, track, walk, ins[4])
+              if (pa > 0) and (xv_stamped(stamp, two, walk, ins[4]) > 0) then
                 let w = word_shl(1, pa - 1)
-              elif (pc > 0) and (xv_imp_get(two, ins[3]) > 0) then
+              elif (pc > 0) and (xv_stamped(stamp, two, walk, ins[3]) > 0) then
                 let w = word_shl(1, pc - 1)
               end
             elif (op == "copy") or (op == "move") then
               let w = xv_imp_get(imp, ins[2])
+              let bs = vec_get(track, ins[2])
+              let carry = (bs > 0) and (word_and(known, word_shl(1, bs - 1)) != 0)
+              let pending = xv_stamped(stamp, pend, walk, ins[2])
+            elif (op == "call") and v2_contains(int_callees, ins[2]) then
+              let pending = 1
             end
-            if d < np then
-              let mask = word_shl(1, d)
+            let bd = vec_get(track, d)
+            if bd > 0 then
+              let mask = word_shl(1, bd - 1)
               let known = word_and(known, word_xor(mask, 0 - 1))
               let imp = xv_imp_kill(imp, mask)
               let w = word_and(w, word_xor(mask, 0 - 1))
-              let vc = xv_imp_kill_value(vc, d + 1)
+              if carry then
+                let known = word_or(known, mask)
+              end
             end
-            let imp = xv_imp_put(imp, d, w)
-            let p1 = 0
-            if (op == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) and (ins[3][0] < np) then
-              let p1 = ins[3][0] + 1
+            # a temporary holding value_class of d's old value no longer
+            # tells anything of d
+            vec_set(ver, d, vec_get(ver, d) + 1)
+            if (w != 0) or (xv_imp_get(imp, d) != 0) then
+              let imp = xv_imp_put(imp, d, w)
             end
-            let vc = xv_imp_put(vc, d, p1)
+            vec_set(stamp, d, walk)
+            vec_set(vc_s, d, 0)
+            if (op == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) and (ins[3][0] != d) then
+              vec_set(vc_s, d, ins[3][0] + 1)
+              vec_set(vc_v, d, vec_get(ver, ins[3][0]))
+            end
             let is_two = 0
             if (op == "const") and (ins[2] == "int") and (ins[3] == "2") then
               let is_two = 1
             end
-            let two = xv_imp_put(two, d, is_two)
+            vec_set(two, d, is_two)
+            vec_set(pend, d, pending)
             if op == "move" then
-              let imp = xv_imp_put(imp, ins[2], 0)
-              let vc = xv_imp_put(vc, ins[2], 0)
-              let two = xv_imp_put(two, ins[2], 0)
+              let s = ins[2]
+              if xv_imp_get(imp, s) != 0 then
+                let imp = xv_imp_put(imp, s, 0)
+              end
+              vec_set(ver, s, vec_get(ver, s) + 1)
+              vec_set(stamp, s, walk)
+              vec_set(vc_s, s, 0)
+              vec_set(two, s, 0)
+              vec_set(pend, s, 0)
             end
+          end
+          # the block's last instruction drops its reads once its edges
+          # have been worked out, below
+          if j < last - 1 then
+            let imp = xv_imp_drop_reads(imp, ins, is_temp)
           end
           let j = j + 1
         end
         let tail = instrs[last - 1]
+        let imp_after = xv_imp_drop_reads(imp, tail, is_temp)
         let targets = vec_get(succs, blk)
         let e = 0
         while e < list_len(targets) do
@@ -2273,7 +2386,11 @@ make a function called xv_class_facts takes func returns facts
           if (tail[0] == "branch") and (e == 0) then
             let out_known = word_or(known, xv_imp_get(imp, tail[1]))
           end
-          if xv_class_join(in_known, in_imp, reached, targets[e], out_known, imp) then
+          # an int callee's result that is not the unwinding mark goes on
+          if (tail[0] == "unwound") and (e == 1) and (xv_stamped(stamp, pend, walk, tail[1]) > 0) and (vec_get(track, tail[1]) > 0) then
+            let out_known = word_or(out_known, word_shl(1, vec_get(track, tail[1]) - 1))
+          end
+          if xv_class_join(in_known, in_imp, reached, targets[e], out_known, imp_after) then
             let changed = true
           end
           let e = e + 1
@@ -2286,17 +2403,55 @@ make a function called xv_class_facts takes func returns facts
   return facts
 end
 
-# The map with every entry whose word is v dropped.
-make a function called xv_imp_kill_value takes imp, v returns out
-  let out = vec_new()
+# imp without the entries of the temporaries ins reads, other than the
+# slot it writes (xv_class_facts).
+make a function called xv_imp_drop_reads takes imp, ins, is_temp returns out
+  let reads = ir_reads(ins)
+  let out = imp
   let k = 0
-  while k < vec_len(imp) do
-    if vec_get(imp, k)[1] != v then
-      vec_push(out, vec_get(imp, k))
+  while k < list_len(reads) do
+    let s = reads[k]
+    if vec_get(is_temp, s) and (xv_imp_get(out, s) != 0) then
+      let wrote = xv_writes_slot(ins[0]) and (ins[1] == s)
+      if not wrote then
+        let out = xv_imp_put(out, s, 0)
+      end
     end
     let k = k + 1
   end
   return out
+end
+
+make a function called xv_zeros takes n returns v
+  let v = vec_new()
+  let i = 0
+  while i < n do
+    vec_push(v, 0)
+    let i = i + 1
+  end
+  return v
+end
+
+# A walk's entry for slot s in vals: valid when its stamp is the walk's,
+# 0 otherwise (xv_class_facts, xv_proven_branches).
+make a function called xv_stamped takes stamp, vals, walk, s returns v
+  if vec_get(stamp, s) != walk then
+    return 0
+  end
+  return vec_get(vals, s)
+end
+
+# The bit plus 1 of the tracked slot whose value_class slot s holds, if s
+# holds one and that slot has not been written since; 0 otherwise.
+make a function called xv_vc_bit takes stamp, vc_s, vc_v, ver, track, walk, s returns b
+  let t1 = xv_stamped(stamp, vc_s, walk, s)
+  if t1 == 0 then
+    return 0
+  end
+  if vec_get(ver, t1 - 1) != vec_get(vc_v, s) then
+    return 0
+  end
+  return vec_get(track, t1 - 1)
 end
 
 # Joins a path's state (known, imp) into block t's entry state: the facts
@@ -2366,19 +2521,20 @@ end
 #   machine words with no test of their type words.
 # - plain_branch: for each instruction, whether it is a branch on a slot only
 #   ever holding unit, a bool or an int, true by its data word alone.
-make a function called xv_kind_analysis takes func returns result
+#   int_callees: the functions it calls whose result is an int (xv_result_int).
+# - always: for each instruction, whether it is a branch certainly taking
+#   its first way, an ensure's value_class(s) == 2 where s is known to be an
+#   int (xv_proven_branches).
+make a function called xv_kind_analysis takes func, int_callees returns result
   require ir_well_formed(func, true)
   let instrs = ir_fn_instrs(func)
   let n = list_len(instrs)
   let nslots = ir_fn_nslots(func)
   let nparams = ir_fn_nparams(func)
   let assigned = xv_assigned_operands(func)
-  # where a test showed a parameter is an int (xv_class_facts)
-  let class_facts = xv_class_facts(func)
-  let np_facts = nparams
-  if np_facts > 62 then
-    let np_facts = 62
-  end
+  # where a test or a call showed a slot is an int (xv_class_facts)
+  let track = xv_class_tracked(func, int_callees, false)
+  let class_facts = xv_class_facts(func, track, int_callees)
   # kinds: what the writes other than clears give; a parameter any value.
   # Starting from nothing, each round can only add bits, so this ends.
   let kinds = vec_new()
@@ -2427,7 +2583,8 @@ make a function called xv_kind_analysis takes func returns result
         let r = 0
         while r < list_len(reads) do
           let rk = vec_get(kinds, reads[r])
-          if (reads[r] < np_facts) and (word_and(vec_get(class_facts, i), word_shl(1, reads[r])) != 0) then
+          let tb = vec_get(track, reads[r])
+          if (tb > 0) and (word_and(vec_get(class_facts, i), word_shl(1, tb - 1)) != 0) then
             let rk = 4
           end
           if word_and(rk, word_xor(want, 0 - 1)) != 0 then
@@ -2443,7 +2600,7 @@ make a function called xv_kind_analysis takes func returns result
       if (op != "clear") and xv_writes_slot(op) then
         let d = ins[1]
         let wk = xv_write_kind(ins, kinds, vec_get(known, i))
-        if ((op == "copy") or (op == "move")) and (ins[2] < np_facts) and (word_and(vec_get(class_facts, i), word_shl(1, ins[2])) != 0) then
+        if ((op == "copy") or (op == "move")) and (vec_get(track, ins[2]) > 0) and (word_and(vec_get(class_facts, i), word_shl(1, vec_get(track, ins[2]) - 1)) != 0) then
           let wk = 4
         end
         let k = word_or(vec_get(kinds, d), wk)
@@ -2474,8 +2631,119 @@ make a function called xv_kind_analysis takes func returns result
     vec_push(plain_branch, (ins[0] == "branch") and vec_get(plain, ins[1]))
     let i = i + 1
   end
-  ensure (vec_len(inline) == nslots) and (vec_len(known) == n) and (vec_len(plain_branch) == n)
-  return [inline, known, plain_branch]
+  let always = xv_proven_branches(func, kinds, track, class_facts)
+  ensure (vec_len(inline) == nslots) and (vec_len(known) == n) and (vec_len(plain_branch) == n) and (vec_len(always) == n)
+  return [inline, known, plain_branch, always]
+end
+
+# For each instruction, whether it is a branch on value_class(s) == 2 where
+# s is certainly an int: s's class fact holds (xv_class_facts), or every
+# write to s gives an int (kinds) and this block wrote it before the test.
+# Between labels: the test's temporaries are made just before the branch.
+make a function called xv_proven_branches takes func, kinds, track, class_facts returns always
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let always = vec_new()
+  # by slot, each entry valid when its stamp is the stretch's (xv_stamped):
+  # whether it holds a value_class certainly 2, the int 2, a test certainly
+  # true, and whether this stretch wrote it
+  let nslots = ir_fn_nslots(func)
+  let stamp = xv_zeros(nslots)
+  let vc2 = xv_zeros(nslots)
+  let two = xv_zeros(nslots)
+  let sure = xv_zeros(nslots)
+  let wrote = xv_zeros(nslots)
+  let walk = 1
+  let i = 0
+  while i < n do
+    let ins = instrs[i]
+    let op = ins[0]
+    # an instruction after one ending a block, with no label, is reached
+    # only from it (an unwinding test going on), or not at all
+    if op == "label" then
+      let walk = walk + 1
+    end
+    vec_push(always, (op == "branch") and (xv_stamped(stamp, sure, walk, ins[1]) > 0))
+    if (op == "clear") or xv_writes_slot(op) then
+      let d = ins[1]
+      let is_vc2 = 0
+      let is_two = 0
+      let is_sure = 0
+      if (op == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) then
+        let s = ins[3][0]
+        let tb = vec_get(track, s)
+        if (tb > 0) and (word_and(vec_get(class_facts, i), word_shl(1, tb - 1)) != 0) then
+          let is_vc2 = 1
+        elif (vec_get(kinds, s) == 4) and (xv_stamped(stamp, wrote, walk, s) > 0) then
+          let is_vc2 = 1
+        end
+      elif (op == "const") and (ins[2] == "int") and (ins[3] == "2") then
+        let is_two = 1
+      elif (op == "op") and (ins[2] == "==") then
+        if (xv_stamped(stamp, vc2, walk, ins[3]) > 0) and (xv_stamped(stamp, two, walk, ins[4]) > 0) then
+          let is_sure = 1
+        elif (xv_stamped(stamp, vc2, walk, ins[4]) > 0) and (xv_stamped(stamp, two, walk, ins[3]) > 0) then
+          let is_sure = 1
+        end
+      elif (op == "copy") or (op == "move") then
+        let is_vc2 = xv_stamped(stamp, vc2, walk, ins[2])
+        let is_two = xv_stamped(stamp, two, walk, ins[2])
+        let is_sure = xv_stamped(stamp, sure, walk, ins[2])
+      end
+      let w = 1
+      if op == "clear" then
+        let w = 0
+      end
+      vec_set(stamp, d, walk)
+      vec_set(vc2, d, is_vc2)
+      vec_set(two, d, is_two)
+      vec_set(sure, d, is_sure)
+      vec_set(wrote, d, w)
+      if op == "move" then
+        vec_set(stamp, ins[2], walk)
+        vec_set(vc2, ins[2], 0)
+        vec_set(two, ins[2], 0)
+        vec_set(sure, ins[2], 0)
+        vec_set(wrote, ins[2], 0)
+      end
+    end
+    let i = i + 1
+  end
+  ensure vec_len(always) == n
+  return always
+end
+
+# Whether every return of func (as lowered, before the ownership stage)
+# gives an int: at each, a value_class(r) == 2 test held on every path, as
+# an ensure's does (lower.patlang, lw_contract), and it has at least one.
+# A return of a failed clause's result never goes on and does not count.
+# A caller takes such a function's result as an int (xv_kind_analysis):
+# each clause it relies on is checked, or proven and its check dropped.
+make a function called xv_result_int takes func returns yes
+  require ir_well_formed(func, false)
+  let instrs = ir_fn_instrs(func)
+  let track = xv_class_tracked(func, [], true)
+  let facts = xv_class_facts(func, track, [])
+  let seen = false
+  let i = 0
+  while i < list_len(instrs) do
+    let ins = instrs[i]
+    if ins[0] == "return" then
+      let failed = (i > 0) and (instrs[i - 1][0] == "call") and (instrs[i - 1][1] == ins[1]) and (instrs[i - 1][2] == "rt_contract_failed")
+      if not failed then
+        let tb = vec_get(track, ins[1])
+        if tb == 0 then
+          return false
+        end
+        if word_and(vec_get(facts, i), word_shl(1, tb - 1)) == 0 then
+          return false
+        end
+        let seen = true
+      end
+    end
+    let i = i + 1
+  end
+  return seen
 end
 
 # A retain or release of slot s, unless s only ever holds an inline value.
@@ -2486,8 +2754,64 @@ make a function called xv_count_unless_inline takes b, which, s, n, inline retur
   return xv_count(b, which, s, n)
 end
 
-# facts: the program facts.
-make a function called xv_fn_asm takes func, facts returns asm
+# For each label, the index of its instruction (-1 for a label not there).
+make a function called xv_label_index takes instrs returns at
+  let at = vec_new()
+  let i = 0
+  while i < list_len(instrs) do
+    if instrs[i][0] == "label" then
+      let l = instrs[i][1]
+      while vec_len(at) <= l do
+        vec_push(at, 0 - 1)
+      end
+      vec_set(at, l, i)
+    end
+    let i = i + 1
+  end
+  return at
+end
+
+# A branch whose second way is an ensure's failure (lower.patlang,
+# lw_contract_check: the label, then the constants "postcondition" and the
+# clause's text) on a clause value_class(X) == 2 it did not prove: an
+# assembly comment the build prints as a warning (compile.patlang,
+# v2_print_asm_warnings), so the author can tighten a require or the code.
+make a function called xv_ensure_warning takes b, name, instrs, label_at, l_fail returns done
+  if (l_fail < 0) or (l_fail >= vec_len(label_at)) then
+    return false
+  end
+  let k = vec_get(label_at, l_fail)
+  if k < 0 then
+    return false
+  end
+  let kind = ""
+  let j = k + 1
+  while (j < list_len(instrs)) and (j < k + 8) do
+    let ins = instrs[j]
+    if (ins[0] == "const") and (ins[2] == "str") then
+      if kind == "" then
+        let kind = ins[3]
+        if kind != "postcondition" then
+          return false
+        end
+      else
+        let text = ins[3]
+        let len = text.length
+        let int_form = (len >= 18) and (substr(text, 0, 12) == "value_class(") and (substr(text, len - 6, 6) == ") == 2")
+        if int_form and (not str_contains(text, " and ")) and (not str_contains(text, " or ")) then
+          sb_push(b, "; v2 warning: " + name + ": ensure " + text + " is checked at run time" + xv_nl())
+        end
+        return true
+      end
+    end
+    let j = j + 1
+  end
+  return false
+end
+
+# facts: the program facts. int_callees: the functions func calls whose
+# result is an int (xv_result_int, from each one's summary).
+make a function called xv_fn_asm takes func, facts, int_callees returns asm
   require ir_well_formed(func, true)
   # int's + tests its event flag only when its events are handled
   let plus_events = xv_facts_used(facts)[0]
@@ -2521,11 +2845,13 @@ make a function called xv_fn_asm takes func, facts returns asm
     let p = p + 1
   end
   let data = sb_new()
-  let kinds = xv_kind_analysis(func)
+  let kinds = xv_kind_analysis(func, int_callees)
   let inline = kinds[0]
   let known = kinds[1]
   let plain_branch = kinds[2]
+  let always = kinds[3]
   let instrs = ir_fn_instrs(func)
+  let label_at = xv_label_index(instrs)
   let i = 0
   while i < list_len(instrs) do
     let ins = instrs[i]
@@ -2569,7 +2895,11 @@ make a function called xv_fn_asm takes func, facts returns asm
       xv_un_known(b, ins[2], ins[1], ins[3], i)
     elif op == "un" then
       xv_un(b, ins[2], ins[1], ins[3], i)
+    elif (op == "branch") and vec_get(always, i) then
+      # an ensure value_class(s) == 2 proven: s is an int here
+      xv_line(b, "jmp " + xv_label(name, ins[2]))
     elif (op == "branch") and vec_get(plain_branch, i) then
+      xv_ensure_warning(b, name, instrs, label_at, ins[3])
       # unit, a bool or an int: true by its data word
       xv_line(b, "mov rax, " + xv_d(ins[1]))
       xv_line(b, "test rax, rax")
@@ -2588,6 +2918,7 @@ make a function called xv_fn_asm takes func, facts returns asm
     elif op == "jump" then
       xv_line(b, "jmp " + xv_label(name, ins[1]))
     elif op == "branch" then
+      xv_ensure_warning(b, name, instrs, label_at, ins[3])
       # unit, a bool and an int are true by their data word; any other value
       # by rt_truthy (runtime/numbers.patlang)
       xv_line(b, "mov rax, " + xv_t(ins[1]))

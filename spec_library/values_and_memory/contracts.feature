@@ -27,6 +27,11 @@ Feature: the runtime and compiler state their contracts (spec 2.4)
     Then the default build checks its require and not its ensure, and the other checks both
     And programs using threads, objects, logic and the virtual file system, built with --check-runtime, print what their default builds print
 
+  Scenario: an ensure that a result is an int is proven or checked, and its callers use it
+    Given a function whose ensure value_class(r) == 2 its body proves, one whose body cannot prove it, and a function comparing their results
+    When the program is built in the default way and run
+    Then the compiler warns of the second clause alone, the comparison calls no operator's function, and the second function stops where its result is a bigint
+
   Scenario: whether contracts are checked is one setting
     Given the compiler and runtime sources
     When they are searched for what decides whether a require or ensure is checked
