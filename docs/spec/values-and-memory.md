@@ -884,7 +884,10 @@ requires. It is invisible to programs. The rules:
    bounds fit in an int are the machine operation alone, with no overflow
    test, and their result is again such an int: a counter `let i = i + 1`
    under `i < n` stays one. Bounds a loop changes are widened to the least
-   or greatest int where the loop goes round. Other `+`, `-` and `*` of two
+   or greatest int where the loop goes round, then narrowed again by the
+   loop's own tests: a counter under `j < 4` is at most 4 after the loop.
+   A function's result bounds come from its body and its callees' bounds,
+   each function's worked out after those it calls. Other `+`, `-` and `*` of two
    such ints skip the
    tests and still call the operator's function on an overflow, `%` on a
    zero divisor and `/` when the quotient is not whole (`rt_known_ranges`). A branch on a slot
@@ -935,6 +938,13 @@ call that may give the mark has no unwind code.
   for it alone, as many pages as it needs with no size class's rounding,
   and given back when it is freed. A browser's memory only grows, so there
   it comes from the range as any other block does.
+- No block is larger than an address space can hold, 2^56 bytes
+  (`rt_address_bytes`): a request for more stops the program, out of memory,
+  before any size is worked out. So every size and size class is an int with
+  bounds, and the allocator's arithmetic is the machine's, with no overflow
+  test (2.2 rule 5); addresses and counts of blocks are machine words, added
+  with `word_add`. This took `[i, 2]` made and dropped from about 990 to 720
+  cycles, and a vec from about 3,030 to 2,830.
 - **Each thread** has its own free lists and its own bump chunk, taken
   from the reservation with one atomic add. A thread allocates and frees
   on its own lists with no lock and no atomic.

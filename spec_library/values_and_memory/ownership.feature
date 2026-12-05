@@ -40,6 +40,7 @@ Feature: five ownership rules, and no others (spec 2.2)
     Given a loop counting up under a bound that is an int, arithmetic on a word masked to 255, a sum of two such results from calls, and adding 1 to any int
     When their generated code is inspected
     Then the first three test for no overflow and call no operator's function, the last still tests for overflow, and they print what they did
+    And the allocator's rt_alloc and rt_free test for no overflow
 
   Scenario: every ownership fact the compiler uses comes from these rules
     Given the compiler's source

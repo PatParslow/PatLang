@@ -94,6 +94,23 @@ end
 
 # imp without what it says of s, and without s's own entry.
 make a function called xr_imp_kill takes imp, s returns out
+  # most writes are to a slot imp says nothing of: nothing to rebuild
+  let named = false
+  let k = 0
+  while (k < list_len(imp)) and (not named) do
+    let e = imp[k]
+    if e[0] == s then
+      let named = true
+    elif (e[1] != "none") and (xr_map_get(e[1], s) != false) then
+      let named = true
+    elif (e[2] != "none") and (xr_map_get(e[2], s) != false) then
+      let named = true
+    end
+    let k = k + 1
+  end
+  if not named then
+    return imp
+  end
   let out = []
   let k = 0
   while k < list_len(imp) do
@@ -297,13 +314,77 @@ make a function called xv_range_facts takes func, callees, plus_events, at_call 
   let scratch = [[xv_zeros(nslots), xv_zeros(nslots), xv_zeros(nslots)], [xv_zeros(nslots), xv_zeros(nslots), xv_zeros(nslots)], [xv_zeros(nslots), xv_zeros(nslots), xv_zeros(nslots)], vec_new()]
   vec_push(scratch[3], 0)
   let walk = 0
+  # phase 0 settles the entry states, widening along back edges. Then each
+  # narrowing round computes every block's entry state afresh, in order,
+  # from what its predecessors last gave it (outs): those before it this
+  # round, those after it (along back edges) the round before. Applying the
+  # analysis again to a sound result is sound, and it takes back a bound a
+  # loop's test puts on what the widening let go: j under j < 4 is at most
+  # 4 again, at the loop's head and everywhere after it. Two rounds, so a
+  # bound that comes round a back edge is taken back too. Then a pass
+  # records the facts.
+  let preds = vec_new()
+  let outs = vec_new()
+  let b0 = 0
+  while b0 < nb do
+    vec_push(preds, [])
+    vec_push(outs, false)
+    let b0 = b0 + 1
+  end
+  let b0 = 0
+  while b0 < nb do
+    let ts = vec_get(succs, b0)
+    let e = 0
+    while e < list_len(ts) do
+      vec_set(preds, ts[e], list_push(vec_get(preds, ts[e]), [b0, e]))
+      let e = e + 1
+    end
+    let b0 = b0 + 1
+  end
+  let phase = 0
+  let rounds = 2
   let record = false
   let running = true
   while running do
     let changed = false
+    let narrowing = (phase > 0) and (not record)
+    let to_r = in_r
+    let to_imp = in_imp
+    let to_reached = reached
+    if narrowing then
+      let to_r = vec_new()
+      let to_imp = vec_new()
+      let to_reached = vec_new()
+      let b0 = 0
+      while b0 < nb do
+        vec_push(to_r, [])
+        vec_push(to_imp, [])
+        vec_push(to_reached, b0 == 0)
+        let b0 = b0 + 1
+      end
+    end
     let blk = 0
     while blk < nb do
-      if vec_get(reached, blk) then
+      let go = vec_get(reached, blk)
+      if narrowing and (blk > 0) then
+        let ps = vec_get(preds, blk)
+        let k = 0
+        while k < list_len(ps) do
+          let po = vec_get(outs, ps[k][0])
+          if po != false then
+            let o = po[ps[k][1]]
+            if o != false then
+              xr_join(to_r, to_imp, to_reached, blk, o[0], o[1], false, scratch)
+            end
+          end
+          let k = k + 1
+        end
+        let go = vec_get(to_reached, blk)
+      end
+      if narrowing and (not go) then
+        vec_set(outs, blk, false)
+      end
+      if go then
         let first = vec_get(starts, blk)
         let last = n
         if blk + 1 < nb then
@@ -311,7 +392,7 @@ make a function called xv_range_facts takes func, callees, plus_events, at_call 
         end
         let walk = walk + 1
         let touched = vec_new()
-        let entry = vec_get(in_r, blk)
+        let entry = vec_get(to_r, blk)
         let k = 0
         while k < list_len(entry) do
           let es = entry[k][0]
@@ -321,7 +402,7 @@ make a function called xv_range_facts takes func, callees, plus_events, at_call 
           vec_push(touched, es)
           let k = k + 1
         end
-        let imp = vec_get(in_imp, blk)
+        let imp = vec_get(to_imp, blk)
         let j = first
         while j < last do
           let ins = instrs[j]
@@ -381,6 +462,21 @@ make a function called xv_range_facts takes func, callees, plus_events, at_call 
                 let has = true
                 let lo = xr_min()
                 let hi = xr_max()
+                if (ins[2] == "word_shr") and (list_len(ins[3]) == 2) and xr_const_in(rst, rlo, rhi, walk, ins[3][1], 1, 63) then
+                  # a logical shift right by k: below 2^(64 - k), and a
+                  # bounded word of 0 or more within its bounds shifted
+                  let sh = vec_get(rlo, ins[3][1])
+                  let a = ins[3][0]
+                  let lo = 0
+                  let hi = pow(2, 64 - sh) - 1
+                  if (vec_get(rst, a) == walk) and (vec_get(rlo, a) >= 0) then
+                    let lo = word_shr(vec_get(rlo, a), sh)
+                    let hi = word_shr(vec_get(rhi, a), sh)
+                  end
+                elif ins[2] == "mem_load_byte" then
+                  let lo = 0
+                  let hi = 255
+                end
                 if (ins[2] == "word_and") and (list_len(ins[3]) == 2) then
                   let k = 0
                   while k < 2 do
@@ -582,6 +678,7 @@ make a function called xv_range_facts takes func, callees, plus_events, at_call 
             let k = k + 1
           end
           let targets = vec_get(succs, blk)
+          let edge_outs = []
           let e = 0
           while e < list_len(targets) do
             let out_r = out
@@ -597,21 +694,33 @@ make a function called xv_range_facts takes func, callees, plus_events, at_call 
               let ce = callees[xv_stamped(vst, pend, walk, tail[1]) - 1]
               let out_r = xr_meet(out, [[tail[1], ce[1], ce[2]]])
             end
-            if out_r != "empty" then
-              if xr_join(in_r, in_imp, reached, targets[e], out_r, imp_after, targets[e] <= blk, scratch) then
+            if out_r == "empty" then
+              let edge_outs = list_push(edge_outs, false)
+            else
+              let edge_outs = list_push(edge_outs, [out_r, imp_after])
+              if (not narrowing) and xr_join(to_r, to_imp, to_reached, targets[e], out_r, imp_after, targets[e] <= blk, scratch) then
                 let changed = true
               end
             end
             let e = e + 1
           end
+          vec_set(outs, blk, edge_outs)
         end
       end
       let blk = blk + 1
     end
     if record then
       let running = false
+    elif narrowing then
+      let in_r = to_r
+      let in_imp = to_imp
+      let reached = to_reached
+      let phase = phase + 1
+      if phase > rounds then
+        let record = true
+      end
     elif not changed then
-      let record = true
+      let phase = 1
     end
   end
   ensure (vec_len(ops_int) == n) and (vec_len(fits) == n) and (vec_len(ret) == n)
@@ -637,6 +746,14 @@ make a function called xr_class_map takes rst, walk, s returns m
     return []
   end
   return [[s, xr_min(), xr_max()]]
+end
+
+# Whether slot s holds an int constant from lo to hi here.
+make a function called xr_const_in takes rst, rlo, rhi, walk, s, lo, hi returns yes
+  if vec_get(rst, s) != walk then
+    return false
+  end
+  return (vec_get(rlo, s) == vec_get(rhi, s)) and (vec_get(rlo, s) >= lo) and (vec_get(rlo, s) <= hi)
 end
 
 make a function called xr_callee takes callees, name returns at
@@ -898,13 +1015,18 @@ end
 
 # A function's result, as lowered (before the ownership stage): [lo, hi]
 # when every return reached gives an int between them, and it has one,
-# false otherwise. A return of a failed clause's result never goes on and
+# false otherwise. callees: [name, lo, hi] of those it calls whose result is
+# an int (from an earlier round, jobs.patlang). A return of a failed
+# clause's result never goes on and
 # does not count. Callers take it as an int (xv_kind_analysis): each fact
 # it rests on was proven, or tested by a check that stays.
-make a function called xv_result_range takes func, plus_events returns bounds
+make a function called xv_result_range takes func, plus_events, callees returns bounds
   require ir_well_formed(func, false)
   let instrs = ir_fn_instrs(func)
-  let rf = xv_range_facts(func, [], plus_events, true)
+  if not xr_may_return_int(func, callees) then
+    return false
+  end
+  let rf = xv_range_facts(func, callees, plus_events, true)
   let ret = rf[4]
   let lo = 0
   let hi = 0
@@ -935,4 +1057,116 @@ make a function called xv_result_range takes func, plus_events returns bounds
     return false
   end
   return [lo, hi]
+end
+
+# Whether func's result could be an int, by what writes the slots it
+# returns, before the flow analysis (xv_result_range): most functions return
+# a list, a string or unit, and need none. A slot could hold an int unless
+# some write to it gives something else: a constant of another kind, a
+# comparison, `not`, a list, a closure, a closure's call, a call of a
+# function whose result is not an int, a primitive or an external
+# function's result that is no machine word, or a copy of such a slot. A
+# slot value_class tests can become an int there whatever wrote it (an
+# ensure value_class(r) == 2 does). Returns no path reaches, and a failed
+# clause's, do not count. A call's result is an int only when its callee's
+# is (callees), as the analysis takes it.
+make a function called xr_may_return_int takes func, callees returns yes
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let blocks = xv_flow_blocks(instrs)
+  let starts = blocks[0]
+  let succs = blocks[1]
+  let nb = vec_len(starts)
+  let seen = vec_new()
+  let b = 0
+  while b < nb do
+    vec_push(seen, false)
+    let b = b + 1
+  end
+  let work = vec_new()
+  vec_push(work, 0)
+  vec_set(seen, 0, true)
+  let at = 0
+  while at < vec_len(work) do
+    let ts = vec_get(succs, vec_get(work, at))
+    let k = 0
+    while k < list_len(ts) do
+      if not vec_get(seen, ts[k]) then
+        vec_set(seen, ts[k], true)
+        vec_push(work, ts[k])
+      end
+      let k = k + 1
+    end
+    let at = at + 1
+  end
+  let may = vec_new()
+  let tested = vec_new()
+  let s = 0
+  while s < ir_fn_nslots(func) do
+    vec_push(may, true)
+    vec_push(tested, false)
+    let s = s + 1
+  end
+  let i = 0
+  while i < n do
+    let ins = instrs[i]
+    if (ins[0] == "prim") and (ins[2] == "value_class") and (list_len(ins[3]) == 1) then
+      vec_set(tested, ins[3][0], true)
+    end
+    let i = i + 1
+  end
+  let changed = true
+  while changed do
+    let changed = false
+    let i = 0
+    while i < n do
+      let ins = instrs[i]
+      let op = ins[0]
+      if xv_writes_slot(op) and (op != "clear") and vec_get(may, ins[1]) and (not vec_get(tested, ins[1])) then
+        let ok = true
+        if op == "const" then
+          let ok = ins[2] == "int"
+        elif (op == "prim") or (op == "extern") or (op == "externf") then
+          let ok = xv_write_kind(ins, [], false) == 4
+        elif op == "op" then
+          let ok = not xv_is_cmp(ins[2])
+        elif op == "un" then
+          let ok = ins[2] != "not"
+        elif (op == "copy") or (op == "move") or (op == "take") then
+          let ok = vec_get(may, ins[2])
+        elif (op == "list") or (op == "closure") or (op == "callv") then
+          let ok = false
+        elif op == "call" then
+          let ok = xr_callee(callees, ins[2]) >= 0
+        end
+        if not ok then
+          vec_set(may, ins[1], false)
+          let changed = true
+        end
+      end
+      let i = i + 1
+    end
+  end
+  let b = 0
+  while b < nb do
+    if vec_get(seen, b) then
+      let last = n
+      if b + 1 < nb then
+        let last = vec_get(starts, b + 1)
+      end
+      let i = vec_get(starts, b)
+      while i < last do
+        let ins = instrs[i]
+        if ins[0] == "return" then
+          let failed = (i > 0) and (instrs[i - 1][0] == "call") and (instrs[i - 1][1] == ins[1]) and (instrs[i - 1][2] == "rt_contract_failed")
+          if (not failed) and (not vec_get(may, ins[1])) then
+            return false
+          end
+        end
+        let i = i + 1
+      end
+    end
+    let b = b + 1
+  end
+  return true
 end

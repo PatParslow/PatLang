@@ -136,9 +136,9 @@ end
 # is an int and between which bounds (ranges.patlang, xv_result_range),
 # which its callers' code depends on. plus_events: whether int's + can be
 # handled (then + can give anything).
-make a function called jb_summary takes func, plus_events returns s
+make a function called jb_summary takes func, plus_events, callees returns s
   let s = [ir_fn_name(func), ir_fn_nparams(func), "borrows every parameter", "result owned by the caller"]
-  let bounds = xv_result_range(func, plus_events)
+  let bounds = xv_result_range(func, plus_events, callees)
   if bounds == false then
     return list_push(s, "result any value")
   end
@@ -186,28 +186,164 @@ make a function called jb_bucket takes name returns i
 end
 
 # The summaries are made by workers, each a share of the functions: each
-# runs xv_result_range's flow analysis, seconds for the compiler's own.
+# runs xv_result_range's flow analysis, seconds for the compiler's own. A
+# function's bounds use its callees': the functions go by levels, each after
+# those it calls (jb_call_levels), a level's at once. A callee in a cycle
+# with its caller has no summary yet when the caller's is made, and gives
+# it no bounds: sound, as any value is.
 make a function called jb_summaries takes fns, workers, plus_events returns table
+  let levels = jb_call_levels(fns)
+  let table = jb_summary_table([])
+  let at = 0
+  while at < list_len(levels) do
+    let work = []
+    let k = 0
+    while k < list_len(levels[at]) do
+      let f = fns[levels[at][k]]
+      let work = list_push(work, [f, jb_int_callees(table, f)])
+      let k = k + 1
+    end
+    let table = jb_summary_round(work, workers, plus_events, table)
+    let at = at + 1
+  end
+  return table
+end
+
+# The functions' indexes by level: a function's level is one more than
+# the highest of the functions it calls, those in a cycle with it left out
+# (a walk of the calls, depth first, without recursion).
+make a function called jb_call_levels takes fns returns levels
+  let n = list_len(fns)
+  let names = jb_summary_table([])
+  let i = 0
+  while i < n do
+    let b = jb_bucket(ir_fn_name(fns[i]))
+    vec_set(names, b, list_push(vec_get(names, b), [ir_fn_name(fns[i]), i]))
+    let i = i + 1
+  end
+  let calls = vec_new()
+  let i = 0
+  while i < n do
+    let found = []
+    let cs = jb_callees(fns[i])
+    let k = 0
+    while k < list_len(cs) do
+      let entries = vec_get(names, jb_bucket(cs[k]))
+      let m = 0
+      while m < list_len(entries) do
+        if entries[m][0] == cs[k] then
+          let found = list_push(found, entries[m][1])
+        end
+        let m = m + 1
+      end
+      let k = k + 1
+    end
+    vec_push(calls, found)
+    let i = i + 1
+  end
+  # state: 0 not reached, 1 on the walk's stack, 2 done
+  let state = xv_zeros(n)
+  let level = xv_zeros(n)
+  let top = 0
+  let i = 0
+  while i < n do
+    if vec_get(state, i) == 0 then
+      # the stack's frames [function, next call] are its first sp entries
+      let stack = vec_new()
+      vec_push(stack, [i, 0])
+      let sp = 1
+      vec_set(state, i, 1)
+      while sp > 0 do
+        let fr = vec_get(stack, sp - 1)
+        let f = fr[0]
+        let cs = vec_get(calls, f)
+        if fr[1] < list_len(cs) then
+          vec_set(stack, sp - 1, [f, fr[1] + 1])
+          let c = cs[fr[1]]
+          if vec_get(state, c) == 0 then
+            vec_set(state, c, 1)
+            if sp < vec_len(stack) then
+              vec_set(stack, sp, [c, 0])
+            else
+              vec_push(stack, [c, 0])
+            end
+            let sp = sp + 1
+          end
+        else
+          let lv = 0
+          let k = 0
+          while k < list_len(cs) do
+            if (vec_get(state, cs[k]) == 2) and (vec_get(level, cs[k]) + 1 > lv) then
+              let lv = vec_get(level, cs[k]) + 1
+            end
+            let k = k + 1
+          end
+          vec_set(level, f, lv)
+          vec_set(state, f, 2)
+          if lv > top then
+            let top = lv
+          end
+          let sp = sp - 1
+        end
+      end
+    end
+    let i = i + 1
+  end
+  let levels = vec_new()
+  let l = 0
+  while l <= top do
+    vec_push(levels, [])
+    let l = l + 1
+  end
+  let i = 0
+  while i < n do
+    let l = vec_get(level, i)
+    vec_set(levels, l, list_push(vec_get(levels, l), i))
+    let i = i + 1
+  end
+  return vec_to_list(levels)
+end
+
+# A table of the summaries given ([name, summary] each by its bucket).
+make a function called jb_summary_table takes summaries returns table
   let table = vec_new()
   let i = 0
   while i < 1024 do
     vec_push(table, [])
     let i = i + 1
   end
+  let i = 0
+  while i < list_len(summaries) do
+    let s = summaries[i]
+    let b = jb_bucket(s[0])
+    vec_set(table, b, list_push(vec_get(table, b), [s[0], s]))
+    let i = i + 1
+  end
+  return table
+end
+
+# One level: the summaries of jobs ([func, callees] each), added to table,
+# which it gives back. A level of a few functions is done here: starting
+# workers would cost more than it saves.
+make a function called jb_summary_round takes jobs, workers, plus_events, table returns out
+  let ways = workers
+  if list_len(jobs) < 4 * workers then
+    let ways = 1
+  end
   let shares = []
   let w = 0
-  while w < workers do
+  while w < ways do
     let shares = list_push(shares, [plus_events])
     let w = w + 1
   end
   let i = 0
-  while i < list_len(fns) do
-    let w = i % workers
-    let shares = list_set(shares, w, list_push(shares[w], fns[i]))
+  while i < list_len(jobs) do
+    let w = i % ways
+    let shares = list_set(shares, w, list_push(shares[w], jobs[i]))
     let i = i + 1
   end
   let done = []
-  if workers == 1 then
+  if ways == 1 then
     let done = [jb_summary_share(shares[0])]
   else
     let done = parallel_map(shares, "jb_summary_share")
@@ -226,12 +362,12 @@ make a function called jb_summaries takes fns, workers, plus_events returns tabl
   return table
 end
 
-# A share: whether int's + can be handled, then the functions.
+# A share: whether int's + can be handled, then [func, callees] each.
 make a function called jb_summary_share takes share returns summaries
   let summaries = []
   let i = 1
   while i < list_len(share) do
-    let summaries = list_push(summaries, jb_summary(share[i], share[0]))
+    let summaries = list_push(summaries, jb_summary(share[i][0], share[0], share[i][1]))
     let i = i + 1
   end
   return summaries

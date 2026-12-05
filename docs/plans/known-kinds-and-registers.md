@@ -147,6 +147,27 @@ below; step 3 (registers) follows once enough slots are known ints.
    generating code, against 129 s before (not under the same load), and
    `rt_big_frame` builds uncached in the same 3 minutes. Dropping a variable's entry after its last use would
    bound it by what is live.
+
+   Then, the same day, the allocator. Its sizes had no upper bound, so
+   `16 + payload` might overflow and everything after it stayed generic.
+   `rt_alloc` now stops the program, out of memory, for a payload above
+   2^56 bytes (`rt_address_bytes`, more than any address space), and the
+   size helpers require ints within that. Addresses and block counts are
+   added with `word_add`. Three changes to the analysis made the bounds
+   reach the code:
+   - narrowing: after the widened fixpoint, two rounds recompute each
+     block's entry from its predecessors in order, which takes back the
+     bound a loop's test sets (`rt_class_steps`'s `j < 4`);
+   - `word_shr` of a bounded word, and `mem_load_byte`, have bounds;
+   - summaries use their callees' bounds: functions go by call levels,
+     each after those it calls, cycles cut. A cheap test first skips a
+     function whose returns cannot be ints (2,056 of the compiler's 2,480
+     functions; it is stricter than the analysis for one, which is safe).
+     The compiler's summaries take 2.1 s, against 2.5 s before ranges.
+
+   `rt_alloc`'s code went from 3,125 lines to 1,916 with no overflow test;
+   `[i, 2]` made and dropped from about 990 cycles to 720, a vec from 3,030
+   to 2,830.
 3. **Registers**, as below.
 
 Each step is measured before the next, with the fixtures under "Measuring".

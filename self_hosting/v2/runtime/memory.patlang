@@ -50,6 +50,15 @@ make a function called rt_reserve_bytes returns n
   return n
 end
 
+# No x64 address space holds more bytes (2^56, with five-level paging): a
+# block's size, and any count of bytes of memory, is below it, so sums and
+# products of such counts fit in an int.
+make a function called rt_address_bytes returns n
+  let n = 72057594037927936
+  ensure n > 0
+  return n
+end
+
 make a function called rt_chunk_bytes returns n
   let n = 1048576
   ensure n >= 4096
@@ -238,9 +247,10 @@ end
 
 # The largest power of two below n, for n above 256.
 make a function called rt_class_base takes n returns base
-  require n > 256
+  require (value_class(n) == 2) and (n > 256) and (n <= 2 * rt_address_bytes())
   let base = 256
-  while base * 2 < n do
+  # base * 2 < n, as base <= (n - 1) / 2, so base * 2 cannot overflow
+  while base <= word_shr(n - 1, 1) do
     let base = base * 2
   end
   ensure (base < n) and (base * 2 >= n) and (word_and(base, base - 1) == 0)
@@ -249,10 +259,11 @@ end
 
 # How many quarter steps of base (1 to 4) reach n, rounding up.
 make a function called rt_class_steps takes base, n returns j
-  require (base >= 256) and (n > base) and (n <= base * 2)
+  require (value_class(base) == 2) and (value_class(n) == 2) and (base >= 256) and (base <= rt_address_bytes()) and (n > base) and (n <= base * 2)
   let step = word_shr(base, 2)
   let j = 1
-  while base + j * step < n do
+  # base + 4 * step is base * 2, at least n: j stops at 4 at the latest
+  while (j < 4) and (base + j * step < n) do
     let j = j + 1
   end
   ensure (j >= 1) and (j <= 4)
@@ -262,7 +273,7 @@ end
 # A block's whole size: header and payload, 8-aligned, at least 24 bytes;
 # above 256 bytes, rounded up to a quarter step of its power of two.
 make a function called rt_size_class takes payload returns size
-  require (value_class(payload) == 2) and (payload >= 0)
+  require (value_class(payload) == 2) and (payload >= 0) and (payload <= rt_address_bytes())
   let n = 16 + payload
   let rem = word_and(n, 7)
   if rem != 0 then
@@ -285,7 +296,7 @@ end
 # A size class's list index: 0-31 for the 8-byte steps up to 256, then four
 # per power of two.
 make a function called rt_class_index takes size returns idx
-  require (size >= 24) and (word_and(size, 7) == 0)
+  require (value_class(size) == 2) and (size >= 24) and (size <= 2 * rt_address_bytes()) and (word_and(size, 7) == 0)
   if size <= 256 then
     let idx = word_shr(size, 3) - 1
     ensure (idx >= 0) and (idx < 160)
@@ -294,7 +305,8 @@ make a function called rt_class_index takes size returns idx
   let base = rt_class_base(size)
   let k = 0
   let b = base
-  while b > 256 do
+  # b halves from at most 2^56 to 256: 48 times at most
+  while (b > 256) and (k < 64) do
     let b = word_shr(b, 1)
     let k = k + 1
   end
@@ -355,16 +367,16 @@ make a function called rt_move_blocks takes from_head, from_len, to_head, to_len
 end
 
 make a function called rt_pool_head takes idx returns addr
-  require (idx >= 0) and (idx < 160)
-  let addr = runtime_state() + 8192 + 8 * idx
-  ensure addr == runtime_state() + 8192 + 8 * idx
+  require (value_class(idx) == 2) and (idx >= 0) and (idx < 160)
+  let addr = word_add(runtime_state(), 8192 + 8 * idx)
+  ensure addr == word_add(runtime_state(), 8192 + 8 * idx)
   return addr
 end
 
 make a function called rt_pool_len takes idx returns addr
-  require (idx >= 0) and (idx < 160)
-  let addr = runtime_state() + 9472 + 8 * idx
-  ensure addr == runtime_state() + 9472 + 8 * idx
+  require (value_class(idx) == 2) and (idx >= 0) and (idx < 160)
+  let addr = word_add(runtime_state(), 9472 + 8 * idx)
+  ensure addr == word_add(runtime_state(), 9472 + 8 * idx)
   return addr
 end
 
@@ -381,6 +393,10 @@ end
 # A block of the given payload size, its count 1.
 make a function called rt_alloc takes payload returns block
   require (value_class(payload) == 2) and (payload >= 0)
+  if payload > rt_address_bytes() then
+    # no address space holds it
+    return rt_fail_memory()
+  end
   let size = rt_size_class(payload)
   if rt_block_own(size) then
     # as many pages as it needs, with no size class's rounding (a quarter of
@@ -398,8 +414,9 @@ make a function called rt_alloc takes payload returns block
   end
   let ctx = rt_context()
   let idx = rt_class_index(size)
-  let head_at = ctx + 16 + 8 * idx
-  let len_at = ctx + 1296 + 8 * idx
+  # addresses are machine words, added as such
+  let head_at = word_add(ctx, 16 + 8 * idx)
+  let len_at = word_add(ctx, 1296 + 8 * idx)
   if mem_load(head_at, 0) == 0 then
     if mem_load(rt_pool_len(idx), 0) > 0 then
       rt_pool_lock()
@@ -410,20 +427,20 @@ make a function called rt_alloc takes payload returns block
   let block = mem_load(head_at, 0)
   if block != 0 then
     mem_store(head_at, 0, mem_load(block, 16))
-    mem_store(len_at, 0, mem_load(len_at, 0) - 1)
+    mem_store(len_at, 0, word_sub(mem_load(len_at, 0), 1))
   else
     let cursor = mem_load(ctx, 0)
-    if cursor + size > mem_load(ctx, 8) then
+    if word_add(cursor, size) > mem_load(ctx, 8) then
       rt_retire_chunk(ctx)
       let chunk = rt_chunk_bytes()
       if size > chunk then
         let chunk = size
       end
       let cursor = rt_take_from_range(chunk)
-      mem_store(ctx, 8, cursor + chunk)
+      mem_store(ctx, 8, word_add(cursor, chunk))
     end
     let block = cursor
-    mem_store(ctx, 0, cursor + size)
+    mem_store(ctx, 0, word_add(cursor, size))
   end
   mem_store(block, 0, 1)
   mem_store(block, 8, size)
@@ -445,11 +462,11 @@ make a function called rt_free takes block returns r
   end
   let ctx = rt_context()
   let idx = rt_class_index(mem_load(block, 8))
-  let head_at = ctx + 16 + 8 * idx
-  let len_at = ctx + 1296 + 8 * idx
+  let head_at = word_add(ctx, 16 + 8 * idx)
+  let len_at = word_add(ctx, 1296 + 8 * idx)
   mem_store(block, 16, mem_load(head_at, 0))
   mem_store(head_at, 0, block)
-  let n = mem_load(len_at, 0) + 1
+  let n = word_add(mem_load(len_at, 0), 1)
   mem_store(len_at, 0, n)
   if n > rt_batch_high() then
     rt_pool_lock()
