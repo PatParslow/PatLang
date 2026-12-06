@@ -42,6 +42,11 @@ Feature: five ownership rules, and no others (spec 2.2)
     Then the first three test for no overflow and call no operator's function, the last still tests for overflow, and they print what they did
     And the allocator's rt_alloc and rt_free test for no overflow
 
+  Scenario: moves through temporaries are not emitted where the values are inline
+    Given a loop counting up to a bound that is an int, a loop whose test is kept in a local read twice, and a local set on one path only
+    When their generated code is inspected
+    Then the first loop's test is a compare and a jump and its body adds to i where it stands, the second still makes its bool, and the third stops reading a unit
+
   Scenario: every ownership fact the compiler uses comes from these rules
     Given the compiler's source
     When it is searched for lists of runtime function names

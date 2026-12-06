@@ -168,7 +168,46 @@ below; step 3 (registers) follows once enough slots are known ints.
    `rt_alloc`'s code went from 3,125 lines to 1,916 with no overflow test;
    `[i, 2]` made and dropped from about 990 cycles to 720, a vec from 3,030
    to 2,830.
-3. **Registers**, as below.
+3. **Registers**, as below, reordered 2026-12-05 after a first try.
+
+   Keeping a slot's data word in a callee-saved register works: code
+   reaches a slot by three forms only (`mov R, [rbp-N]`, `mov [rbp-N], R`,
+   `push qword [rbp-N]`), so a register is a rewrite of those, and a local
+   that only ever holds an int needs no type word at all. The whole runtime
+   built so ran correctly. But it gained about 10% on a summing loop and
+   nothing elsewhere, slightly less than nothing where short helpers paid
+   the save and restore. The loop was about 70 instructions, so it was
+   limited by their number, not by memory latency: type words copied from
+   slot to slot, temporaries cleared after a move, `i < n` made into a bool
+   and copied before the branch (19 instructions), `i + 1` through two
+   temporaries (about 20). The register code is kept in a stash
+   (`#285 step 3: slots' data words in callee-saved registers`).
+
+   So the moves came first (owner, 2026-12-05). `xv_fuse` (`x64.patlang`)
+   rewrites the owned IR before code generation, where the values are
+   inline and an operation can neither unwind nor give a heap value: the
+   operation reads a variable where it stands, where the ownership stage
+   would take it out into a temporary; writes its result where it moves
+   to; reads an int constant as an immediate; a comparison only a branch
+   reads becomes a compare and a jump; and inline temporaries are not
+   cleared. Measured, cycles, the cheapest of four runs on a machine at
+   33-43% load:
+
+   | | before | after |
+   |---|---|---|
+   | summing loop | 8.3 | 4.5 |
+   | `k * 3 - k + i` loop | 13.3 | 6.1 |
+   | `vec_new()` made and dropped | 3,255 | 2,342 |
+   | `[i, 2]` made and dropped | 815 | 468 |
+   | `1/3 + 2/7` | 7,255 | 4,359 |
+   | `mod_make(i, 2^62)` | 1,821 | 1,015 |
+   | `fib(12)` | 6,594 | 6,906 |
+
+   A loop counting up to an int is 12 instructions, from about 45. `fib`
+   is 3 to 5% slower in paired runs, with a dead `let` shifting its code or
+   without; its code is the old code less five dead clears, and it calls
+   nothing on its fast path, so the cause is not known. Registers come
+   back once the loops are short enough for latency to count.
 
 Each step is measured before the next, with the fixtures under "Measuring".
 

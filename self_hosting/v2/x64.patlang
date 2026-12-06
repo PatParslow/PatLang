@@ -32,7 +32,12 @@ make a function called xv_t takes s returns mem
   return "[rbp-" + (16 * s + 16) + "]"
 end
 
+# A slot's data word; or, for ["imm", text], an int constant an operation
+# reads in place of a temporary (xv_fuse, D).
 make a function called xv_d takes s returns mem
+  if value_class(s) != 2 then
+    return s[1]
+  end
   return "[rbp-" + (16 * s + 8) + "]"
 end
 
@@ -2423,6 +2428,230 @@ make a function called xv_ensure_warning takes b, name, instrs, label_at, l_fail
   return false
 end
 
+# ---- the ownership stage's moves, where values are inline ----
+
+# The slots an owned instruction reads as a value: ir_reads, and a move's
+# source. A retain, release or unwound of an inline slot emits nothing.
+make a function called xv_value_reads takes ins returns slots
+  if ins[0] == "move" then
+    return [ins[2]]
+  end
+  return ir_reads(ins)
+end
+
+# Whether an op or un at i can neither unwind nor give a heap value: its
+# result certainly fits (ranges.patlang), or it is a comparison, a bitwise
+# operator, not or bnot on operands known to be of the kind it wants.
+make a function called xv_never_heap takes ins, known, fits returns yes
+  if fits then
+    return true
+  end
+  if not known then
+    return false
+  end
+  if ins[0] == "op" then
+    return xv_is_cmp(ins[2]) or xv_op_machine_only(ins[2])
+  end
+  return (ins[2] == "not") or (ins[2] == "bnot")
+end
+
+# An instruction that emits nothing here: a release, retain or unwound of
+# an inline slot, or a nop.
+make a function called xv_emits_nothing takes ins, inline returns yes
+  let op = ins[0]
+  if op == "nop" then
+    return true
+  end
+  if (op == "release") or (op == "retain") or (op == "unwound") then
+    return vec_get(inline, ins[1])
+  end
+  return false
+end
+
+# Whether an instruction emits nothing once xv_fuse is done with it: as
+# xv_emits_nothing, or a clear of an inline temporary (E below).
+make a function called xv_fuse_skips takes ins, inline, temp, reads returns yes
+  if xv_emits_nothing(ins, inline) then
+    return true
+  end
+  if ins[0] == "clear" then
+    let x = ins[1]
+    return vec_get(temp, x) and vec_get(inline, x) and (vec_get(reads, x) <= 1)
+  end
+  return false
+end
+
+# The owned IR as code generation emits it, the same length, so the
+# analysis's facts by instruction still apply. Where the values are inline,
+# and an operation can neither unwind nor give a heap value
+# (xv_never_heap), the ownership stage's moves through temporaries go. A
+# temporary is a slot that is neither a parameter nor a variable; the
+# front end gives each one write and one read (ir_temps_read_once), and
+# the counts below check it.
+#   A  an operation whose result only moves into D writes D itself;
+#   C  a take of an inline variable (a move out of it, which comes only at
+#      its last read before a write) that only such an operation reads
+#      lets the operation read the variable, which keeps its words;
+#   B  a known comparison whose result only a branch reads becomes
+#      ["cmpbranch", D, op, a, c, then, else, the branch's index], and the
+#      branch a nop;
+#   D  a temporary only an int constant writes, which only such an
+#      operation reads, is the constant in the instruction (xv_d), and the
+#      const goes: these operations load their operands and nothing more;
+#   E  a clear of an inline temporary goes, and a move out of one copies,
+#      leaving its type word: its one read is that move.
+make a function called xv_fuse takes func, inline, known, fits returns out
+  let instrs = ir_fn_instrs(func)
+  let n = list_len(instrs)
+  let nslots = ir_fn_nslots(func)
+  let nparams = ir_fn_nparams(func)
+  let temp = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_push(temp, s >= nparams)
+    let s = s + 1
+  end
+  let vars = ir_fn_vars(func)
+  let v = 0
+  while v < list_len(vars) do
+    if vars[v] < nslots then
+      vec_set(temp, vars[v], false)
+    end
+    let v = v + 1
+  end
+  let reads = xv_zeros(nslots)
+  let writes = xv_zeros(nslots)
+  # where a slot's int constant is written, or -1
+  let const_at = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_push(const_at, 0 - 1)
+    let s = s + 1
+  end
+  let out = vec_new()
+  let i = 0
+  while i < n do
+    let ins = instrs[i]
+    vec_push(out, ins)
+    if (ins[0] == "const") and (ins[2] == "int") then
+      vec_set(const_at, ins[1], i)
+    end
+    let rs = xv_value_reads(ins)
+    let r = 0
+    while r < list_len(rs) do
+      vec_set(reads, rs[r], vec_get(reads, rs[r]) + 1)
+      let r = r + 1
+    end
+    if xv_writes_slot(ins[0]) and (ins[0] != "clear") then
+      vec_set(writes, ins[1], vec_get(writes, ins[1]) + 1)
+    end
+    let i = i + 1
+  end
+  let i = 0
+  while i < n do
+    let ins = vec_get(out, i)
+    let op = ins[0]
+    if ((op == "op") or (op == "un")) and xv_never_heap(ins, vec_get(known, i), vec_get(fits, i)) then
+      # C: each operand a temporary taken from an inline variable just before
+      let p = 3
+      while p < list_len(ins) do
+        let x = ins[p]
+        if vec_get(temp, x) and vec_get(inline, x) and (vec_get(reads, x) == 1) and (vec_get(writes, x) == 1) then
+          # back over what emits nothing and constants, to x's one write
+          let j = i - 1
+          while (j >= 0) and (xv_fuse_skips(vec_get(out, j), inline, temp, reads) or (vec_get(out, j)[0] == "const")) do
+            let j = j - 1
+          end
+          if j >= 0 then
+            let m = vec_get(out, j)
+            if (m[0] == "move") and (m[1] == x) and vec_get(inline, m[2]) and (not xv_written_between(out, j + 1, i, m[2])) then
+              let ins = xv_with(ins, p, m[2])
+              vec_set(out, j, ["nop"])
+            end
+          end
+        end
+        let p = p + 1
+      end
+      # D: an operand only a constant writes
+      let p = 3
+      while p < list_len(ins) do
+        let k = ins[p]
+        if (value_class(k) == 2) and vec_get(temp, k) and (vec_get(reads, k) == 1) and (vec_get(writes, k) == 1) and (vec_get(const_at, k) >= 0) then
+          let ins = xv_with(ins, p, ["imm", vec_get(out, vec_get(const_at, k))[3]])
+          vec_set(out, vec_get(const_at, k), ["nop"])
+        end
+        let p = p + 1
+      end
+      # A: the result written where it moves to
+      let t = ins[1]
+      if vec_get(temp, t) and vec_get(inline, t) and (vec_get(reads, t) == 1) and (vec_get(writes, t) == 1) then
+        let j = i + 1
+        while (j < n) and xv_fuse_skips(vec_get(out, j), inline, temp, reads) do
+          let j = j + 1
+        end
+        if j < n then
+          let m = vec_get(out, j)
+          if (m[0] == "move") and (m[2] == t) and vec_get(inline, m[1]) then
+            let ins = xv_with(ins, 1, m[1])
+            vec_set(out, j, ["nop"])
+          end
+        end
+      end
+      # B: a comparison only a branch reads
+      let d = ins[1]
+      if (op == "op") and vec_get(known, i) and xv_is_cmp(ins[2]) and vec_get(inline, d) and (vec_get(reads, d) == 1) and (vec_get(writes, d) == 1) then
+        let j = i + 1
+        while (j < n) and xv_fuse_skips(vec_get(out, j), inline, temp, reads) do
+          let j = j + 1
+        end
+        if j < n then
+          let br = vec_get(out, j)
+          if (br[0] == "branch") and (br[1] == d) then
+            let ins = ["cmpbranch", d, ins[2], ins[3], ins[4], br[2], br[3], j]
+            vec_set(out, j, ["nop"])
+          end
+        end
+      end
+      vec_set(out, i, ins)
+    elif (op == "clear") and xv_fuse_skips(ins, inline, temp, reads) then
+      vec_set(out, i, ["nop"])
+    elif (op == "move") and vec_get(temp, ins[2]) and vec_get(inline, ins[2]) and (vec_get(reads, ins[2]) == 1) then
+      vec_set(out, i, ["copy", ins[1], ins[2]])
+    end
+    let i = i + 1
+  end
+  ensure vec_len(out) == n
+  return out
+end
+
+# ins with field k set to x.
+make a function called xv_with takes ins, k, x returns out
+  let out = []
+  let i = 0
+  while i < list_len(ins) do
+    if i == k then
+      let out = list_push(out, x)
+    else
+      let out = list_push(out, ins[i])
+    end
+    let i = i + 1
+  end
+  return out
+end
+
+# Whether an instruction from a up to b (not b) writes slot s.
+make a function called xv_written_between takes out, a, b, s returns yes
+  let i = a
+  while i < b do
+    let ins = vec_get(out, i)
+    if (ins[0] != "nop") and xv_writes_slot(ins[0]) and (ins[1] == s) then
+      return true
+    end
+    let i = i + 1
+  end
+  return false
+end
+
 # facts: the program facts. callees: [name, lo, hi] for each function func
 # calls whose result is an int (xv_result_range, from its summary).
 make a function called xv_fn_asm takes func, facts, callees returns asm
@@ -2467,11 +2696,28 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
   let fits = kinds[4]
   let instrs = ir_fn_instrs(func)
   let label_at = xv_label_index(instrs)
+  # what is emitted: the ownership stage's moves through inline temporaries gone
+  let code = xv_fuse(func, inline, known, fits)
   let i = 0
-  while i < list_len(instrs) do
-    let ins = instrs[i]
+  while i < vec_len(code) do
+    let ins = vec_get(code, i)
     let op = ins[0]
-    if op == "const" then
+    if op == "nop" then
+      # nothing
+      let op = "nop"
+    elif op == "cmpbranch" then
+      if vec_get(always, ins[7]) then
+        # an ensure value_class(s) == 2 proven: s is an int here
+        xv_line(b, "jmp " + xv_label(name, ins[5]))
+      else
+        xv_ensure_warning(b, name, instrs, label_at, ins[6])
+        xv_line(b, "mov rax, " + xv_d(ins[3]))
+        xv_line(b, "mov rcx, " + xv_d(ins[4]))
+        xv_line(b, "cmp rax, rcx")
+        xv_line(b, xv_cmp_jump(ins[2]) + " " + xv_label(name, ins[5]))
+        xv_line(b, "jmp " + xv_label(name, ins[6]))
+      end
+    elif op == "const" then
       xv_const(b, ins, data, sym + "_s" + i)
     elif op == "copy" then
       xv_line(b, "mov rax, " + xv_t(ins[2]))

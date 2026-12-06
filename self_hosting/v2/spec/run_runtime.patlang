@@ -116,6 +116,40 @@ make a function called rr_asm_function takes path, sym returns text
   return str_join_lines(out)
 end
 
+# The most instructions of one loop in a function's assembly: for each jump
+# back to a label above it, the instruction lines from that label to the
+# jump.
+make a function called rr_longest_loop takes text returns most
+  let lines = split_lines(text)
+  let most = 0
+  let i = 0
+  while i < list_len(lines) do
+    let line = lines[i]
+    if str_starts_with(line, "    jmp ") then
+      let target = substr(line, 8, line.length - 8) + ":"
+      let j = i - 1
+      while (j >= 0) and (lines[j] != target) do
+        let j = j - 1
+      end
+      if j >= 0 then
+        let count = 0
+        let k = j + 1
+        while k <= i do
+          if str_starts_with(lines[k], "    ") then
+            let count = count + 1
+          end
+          let k = k + 1
+        end
+        if count > most then
+          let most = count
+        end
+      end
+    end
+    let i = i + 1
+  end
+  return most
+end
+
 # The code lines of a file: comments and blank lines left out.
 make a function called rr_code_lines takes path returns lines
   let all = split_lines(read_file(path))
@@ -269,6 +303,23 @@ make a function called st_rr_alloc_ranges takes ctx returns ok
   let a = expect(ctx, "rt_alloc tests for no overflow", contains_text(rr_asm_function(asm, "f_rt_alloc"), "jo "), false)
   let b = expect(ctx, "rt_free tests for no overflow", contains_text(rr_asm_function(asm, "f_rt_free"), "jo "), false)
   return a and b
+end
+
+# Where values are inline and an operation can neither unwind nor give a
+# heap value, the ownership stage's moves through temporaries are not
+# emitted (x64.patlang, xv_fuse): a comparison only a branch reads is a
+# compare and a jump (no bool made, so no .op_done_N_t label), and i + 1
+# reads i and writes it where it stands. count_to's loop was about 45
+# instructions before; 16 leaves room on both sides of the 12 it takes.
+make a function called st_rr_fused_moves takes ctx returns ok
+  let out = rr_run(ctx, "rt_fused_moves")
+  let a = expect(ctx, "count_to(1000), evens_below(9), maybe_set(1), then maybe_set(0) stops", out, "1000" + nl() + "5" + nl() + "true" + nl() + "this operation does not take a unit")
+  let asm = rr_exe("rt_fused_moves") + ".asm"
+  let f = rr_asm_function(asm, "f_count_to")
+  let b = expect(ctx, "count_to makes no bool", contains_text(f, "_t:"), false)
+  let c = expect(ctx, "count_to's loop is at most 16 instructions", rr_longest_loop(f) <= 16, true)
+  let d = expect(ctx, "evens_below still makes its bool, read twice", contains_text(rr_asm_function(asm, "f_evens_below"), "_t:"), true)
+  return a and b and c and d
 end
 
 make a function called st_rr_inline_counts takes ctx returns ok
@@ -1231,6 +1282,8 @@ make a function called register_runtime_steps takes ctx returns done
   step(ctx, "a loop counting up under a bound that is an int, arithmetic on a word masked to 255, a sum of two such results from calls, and adding 1 to any int", "st_rr_noop")
   step(ctx, "the first three test for no overflow and call no operator's function, the last still tests for overflow, and they print what they did", "st_rr_known_ranges")
   step(ctx, "the allocator's rt_alloc and rt_free test for no overflow", "st_rr_alloc_ranges")
+  step(ctx, "a loop counting up to a bound that is an int, a loop whose test is kept in a local read twice, and a local set on one path only", "st_rr_noop")
+  step(ctx, "the first loop's test is a compare and a jump and its body adds to i where it stands, the second still makes its bool, and the third stops reading a unit", "st_rr_fused_moves")
   step(ctx, "there are none: each function's ownership summary is derived from its own source", "st_rr_no_name_lists")
   step(ctx, "there is one reservation and at most one commit", "st_rr_million")
   step(ctx, "they are a few times the final string's size, not the sum of every version", "st_rr_grow")

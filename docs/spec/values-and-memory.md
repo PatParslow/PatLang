@@ -898,6 +898,21 @@ requires. It is invisible to programs. The rules:
    dropped from about 2,100 to 1,660, and a small rational add from about
    11,700 to 9,200.
 
+   Where the values are inline and an operation can neither unwind nor give
+   a heap value (one of those above, or arithmetic whose result's bounds
+   fit), the ownership stage's moves through temporaries are not emitted
+   (`x64.patlang`, `xv_fuse`; `rt_fused_moves`). The operation reads a
+   variable where it stands, where the stage would take it out into a
+   temporary at its last read; it writes its result into the slot the
+   result moves to; and it reads an int constant as part of the
+   instruction. A comparison only a branch reads is the compare and the
+   jump, with no bool made. A temporary holding an inline value is not
+   cleared, and a move out of it leaves its type word: nothing counts it,
+   and it is read once. A loop counting up to an int went from about 8.3
+   cycles a round to 4.5, `[i, 2]` made and dropped from about 815 to 470,
+   a vec from about 3,250 to 2,340, and `mod_make(i, 2^62)` from about
+   1,820 to 1,020.
+
 There are no other rules. Each function's ownership behaviour follows
 from its PatLang source by these rules. It is recorded per function as a
 summary (2.5) and stated as the function's contract (2.4).
@@ -911,8 +926,9 @@ and the call, and those frames release what they own, by these same rules:
   code, the compiled code tests the result. On the mark, the function
   releases every slot it owns at that point and returns the mark in turn.
   The slots it releases are its variables and the temporaries still holding
-  a value. Each one starts as unit when the function is entered, so each
-  holds a value of its own or unit.
+  a value. Each one that can hold a heap value starts as unit when the
+  function is entered, so each holds a value of its own or unit; one that
+  only ever holds an inline value has nothing to release.
 - The mark stops at a call written `caught(f(...))`, which gives it as its
   value. Only the runtime writes `caught`, in a file declaring
   `quiet_operators()`. It does so where a world call, a fiber or a thread
