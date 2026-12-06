@@ -911,7 +911,19 @@ requires. It is invisible to programs. The rules:
    and it is read once. A loop counting up to an int went from about 8.3
    cycles a round to 4.5, `[i, 2]` made and dropped from about 815 to 470,
    a vec from about 3,250 to 2,340, and `mod_make(i, 2^62)` from about
-   1,820 to 1,020.
+   1,820 to 1,020. The word primitives (`word_add` to `word_shr`, not
+   `word_div` or `word_rem`, which can trap) count as such operations.
+
+   A slot read or written inside a loop keeps its data word in a
+   callee-saved register (rbx, r12 to r15), the busiest such slots first
+   (`x64.patlang`, `xv_reg_slots`; `rt_known_registers`). The function saves
+   each register it uses below its slots and restores it at each return and
+   at the unwind tail, so a register keeps its value across any call. A
+   local that only ever holds inline values, every read of which finds an
+   int (`ranges.patlang`, `read_int`), has no type word written or read: it
+   is 2 wherever it is read. A loop over such ints then reaches nothing in
+   the frame. A loop of `k * 3 - k + i` went from about 5.2 cycles a round
+   to 4.0; elsewhere the change was within a few percent either way.
 
 There are no other rules. Each function's ownership behaviour follows
 from its PatLang source by these rules. It is recorded per function as a

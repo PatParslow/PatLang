@@ -209,6 +209,37 @@ below; step 3 (registers) follows once enough slots are known ints.
    nothing on its fast path, so the cause is not known. Registers come
    back once the loops are short enough for latency to count.
 
+   Registers came back on the fused code (2026-12-06), with three changes
+   to the stashed version. `xv_reg_slots` weighs the code as emitted, so a
+   temporary fusion took away wins no register, and any slot used inside a
+   loop qualifies: one read of `n` a round was under the old threshold of
+   3. A local's type word is left out when every read of it finds an int
+   (`read_int`, from the range facts), so a clear no read sees no longer
+   keeps it; the stash asked for every write to store an int, which a
+   cleared local never met. And `xv_reg_word` mapped a type word at
+   `16s + 16` to slot `s - 1`; with few implied type words that never
+   showed, and with more of them it made `rounds` read a unit. Fusion also
+   took in the word primitives, whose temporaries had filled the registers.
+   Cycles, the cheapest of four paired runs on an idle machine:
+
+   | | fused | fused, registers |
+   |---|---|---|
+   | summing loop | 3.80 | 3.75 |
+   | `k * 3 - k + i` loop | 5.17 | 3.96 |
+   | `vec_new()` made and dropped | 1,948 | 1,940 |
+   | `[i, 2]` made and dropped | 397 | 389 |
+   | `1/3 + 2/7` | 3,652 | 3,633 |
+   | `mod_make(i, 2^62)` | 837 | 875 |
+   | `fib(12)` | 5,362 | 5,285 |
+
+   The summing loop's `q` grows without bound, so it is not an int and its
+   `+` keeps the overflow test and the type checks. `mod_make`'s path saves
+   no register and runs fewer instructions than before (its helpers' word
+   primitives fused), so its 5% looks like code placement, as `fib`'s did.
+   `count_to`'s loop is 11 instructions, every value in a register. What is
+   left in such loops is a type word loaded for a store that was dropped
+   (`mov rcx, 2`), and a compare of an implied type word with 2.
+
 Each step is measured before the next, with the fixtures under "Measuring".
 
 ## The first proposal, in three steps
@@ -260,7 +291,7 @@ would not.
 
 Within a function, the slots the analysis proves int keep their data word in
 a callee-saved register (rbx, r12 to r15; the type word is implied), chosen
-by use count, with loop variables first. The function saves the registers it
+from the slots used inside loops, the busiest first. The function saves the registers it
 uses in its prologue and restores them at each `return` and at the unwind
 tail. The rest of a slot's life does not change: it is never released (it is
 inline), and a call passes it by pushing the register with a type word of 2.

@@ -47,6 +47,11 @@ Feature: five ownership rules, and no others (spec 2.2)
     When their generated code is inspected
     Then the first loop's test is a compare and a jump and its body adds to i where it stands, the second still makes its bool, and the third stops reading a unit
 
+  Scenario: a local that only ever holds an int lives in a register
+    Given functions looping over ints, one calling another that uses the same registers, one with no int local, and one a stop unwinds through
+    When their generated code is inspected
+    Then the int locals are in registers, a loop over ints reaches no slot in the frame, the function with none saves none, and they print what they did
+
   Scenario: every ownership fact the compiler uses comes from these rules
     Given the compiler's source
     When it is searched for lists of runtime function names

@@ -2185,6 +2185,7 @@ make a function called xv_kind_analysis takes func, callees, plus_events returns
   let ops_int = rf[0]
   let fits_int = rf[1]
   let src_int = rf[2]
+  let read_int = rf[5]
   # kinds: what the writes other than clears give; a parameter any value.
   # Starting from nothing, each round can only add bits, so this ends.
   let kinds = vec_new()
@@ -2266,6 +2267,10 @@ make a function called xv_kind_analysis takes func, callees, plus_events returns
   end
   let inline = vec_new()
   let plain = vec_new()
+  # a local only ever holding inline values, every read of which finds an
+  # int: its type word, wherever it is read, is 2 (a clear no read sees
+  # leaves it so)
+  let int_only = vec_new()
   let s = 0
   while s < nslots do
     let full = vec_get(kinds, s)
@@ -2274,6 +2279,7 @@ make a function called xv_kind_analysis takes func, callees, plus_events returns
     end
     vec_push(inline, vec_get(written, s) and (word_and(full, 16) == 0))
     vec_push(plain, vec_get(written, s) and (word_and(full, 24) == 0))
+    vec_push(int_only, (s >= nparams) and vec_get(written, s) and (word_and(full, 16) == 0) and vec_get(read_int, s))
     let s = s + 1
   end
   let plain_branch = vec_new()
@@ -2284,8 +2290,8 @@ make a function called xv_kind_analysis takes func, callees, plus_events returns
     let i = i + 1
   end
   let always = xv_proven_branches(func, kinds, rf[3])
-  ensure (vec_len(inline) == nslots) and (vec_len(known) == n) and (vec_len(plain_branch) == n) and (vec_len(always) == n)
-  return [inline, known, plain_branch, always, fits_int]
+  ensure (vec_len(inline) == nslots) and (vec_len(known) == n) and (vec_len(plain_branch) == n) and (vec_len(always) == n) and (vec_len(int_only) == nslots)
+  return [inline, known, plain_branch, always, fits_int, int_only]
 end
 
 # For each instruction, whether it is a branch on value_class(s) == 2 where
@@ -2551,11 +2557,16 @@ make a function called xv_fuse takes func, inline, known, fits returns out
   while i < n do
     let ins = vec_get(out, i)
     let op = ins[0]
-    if ((op == "op") or (op == "un")) and xv_never_heap(ins, vec_get(known, i), vec_get(fits, i)) then
+    let fusable = ((op == "op") or (op == "un")) and xv_never_heap(ins, vec_get(known, i), vec_get(fits, i))
+    if (op == "prim") and xv_word_prim(ins[2]) then
+      let fusable = true
+    end
+    if fusable then
       # C: each operand a temporary taken from an inline variable just before
-      let p = 3
-      while p < list_len(ins) do
-        let x = ins[p]
+      let ops = xv_fuse_operands(ins)
+      let p = 0
+      while p < list_len(ops) do
+        let x = ops[p]
         if vec_get(temp, x) and vec_get(inline, x) and (vec_get(reads, x) == 1) and (vec_get(writes, x) == 1) then
           # back over what emits nothing and constants, to x's one write
           let j = i - 1
@@ -2565,7 +2576,7 @@ make a function called xv_fuse takes func, inline, known, fits returns out
           if j >= 0 then
             let m = vec_get(out, j)
             if (m[0] == "move") and (m[1] == x) and vec_get(inline, m[2]) and (not xv_written_between(out, j + 1, i, m[2])) then
-              let ins = xv_with(ins, p, m[2])
+              let ins = xv_with_operand(ins, p, m[2])
               vec_set(out, j, ["nop"])
             end
           end
@@ -2573,11 +2584,12 @@ make a function called xv_fuse takes func, inline, known, fits returns out
         let p = p + 1
       end
       # D: an operand only a constant writes
-      let p = 3
-      while p < list_len(ins) do
-        let k = ins[p]
+      let ops = xv_fuse_operands(ins)
+      let p = 0
+      while p < list_len(ops) do
+        let k = ops[p]
         if (value_class(k) == 2) and vec_get(temp, k) and (vec_get(reads, k) == 1) and (vec_get(writes, k) == 1) and (vec_get(const_at, k) >= 0) then
-          let ins = xv_with(ins, p, ["imm", vec_get(out, vec_get(const_at, k))[3]])
+          let ins = xv_with_operand(ins, p, ["imm", vec_get(out, vec_get(const_at, k))[3]])
           vec_set(out, vec_get(const_at, k), ["nop"])
         end
         let p = p + 1
@@ -2624,6 +2636,35 @@ make a function called xv_fuse takes func, inline, known, fits returns out
   return out
 end
 
+# A primitive xv_prim emits as one machine operation on its operands' data
+# words (each loaded by xv_d, so an immediate will do), storing an int: it
+# can neither unwind nor give a heap value. word_div and word_rem can trap.
+make a function called xv_word_prim takes name returns yes
+  return (name == "word_add") or (name == "word_sub") or (name == "word_mul") or (name == "word_and") or (name == "word_or") or (name == "word_xor") or (name == "word_shl") or (name == "word_shr")
+end
+
+# The operands of an op, un or primitive that xv_fuse rewrites.
+make a function called xv_fuse_operands takes ins returns ops
+  if ins[0] == "prim" then
+    return ins[3]
+  end
+  let ops = []
+  let p = 3
+  while p < list_len(ins) do
+    let ops = list_push(ops, ins[p])
+    let p = p + 1
+  end
+  return ops
+end
+
+# ins with its q-th operand (xv_fuse_operands) set to x.
+make a function called xv_with_operand takes ins, q, x returns out
+  if ins[0] == "prim" then
+    return xv_with(ins, 3, xv_with(ins[3], q, x))
+  end
+  return xv_with(ins, 3 + q, x)
+end
+
 # ins with field k set to x.
 make a function called xv_with takes ins, k, x returns out
   let out = []
@@ -2652,6 +2693,314 @@ make a function called xv_written_between takes out, a, b, s returns yes
   return false
 end
 
+# ---- slots in registers ----
+#
+# A slot's data word can live in a callee-saved register: code reaches a
+# slot by three forms only (xv_reg_line), so the register replaces the data
+# word's memory there. Its type word stays in the frame, unless the slot is
+# a local only ever holding inline values, every read of which finds an int
+# (xv_kind_analysis's int_only): then it is 2 wherever it is read, and is
+# neither written nor read. The function saves
+# each register it uses below its slots, and restores it before each leave,
+# at a return and at the unwind tail. Every function does so, so a register
+# survives any call; a Windows or Linux system call keeps these registers
+# too, and fiber_switch saves them.
+
+# The registers a local may live in. rsi and rdi carry a Linux system call's
+# arguments (xv_syscall), so they are not among them.
+make a function called xv_save_regs returns regs
+  return ["rbx", "r12", "r13", "r14", "r15"]
+end
+
+make a function called xv_weigh takes weight, s, w returns done
+  vec_set(weight, s, vec_get(weight, s) + w)
+  return true
+end
+
+# For each slot, the register its data word lives in, or "". A read or
+# write of a slot inside a loop counts 1, ten times more for each further
+# loop around it, up to four (a loop runs from a label to the last jump or
+# branch back to it); one outside every loop counts nothing, since the
+# register's save and restore cost about as much. A slot used in a loop gets
+# a register, the busiest slots first. code is what is
+# emitted (xv_fuse), so a temporary fusion took away counts nothing: a
+# cmpbranch reads its two operands and jumps to two labels, and an immediate
+# is no slot.
+make a function called xv_reg_slots takes func, code returns regs
+  let instrs = ir_fn_instrs(func)
+  let n = vec_len(code)
+  let nslots = ir_fn_nslots(func)
+  let regs = vec_new()
+  let s = 0
+  while s < nslots do
+    vec_push(regs, "")
+    let s = s + 1
+  end
+  # spawn_exec keeps its block in r12 while it reads its arguments (xv_linux)
+  let i = 0
+  while i < n do
+    let ins = vec_get(code, i)
+    if (ins[0] == "extern") and (ins[2] == "LINUX") and (ins[3] == "spawn_exec") then
+      return regs
+    end
+    let i = i + 1
+  end
+  let label_at = xv_label_index(instrs)
+  let delta = xv_zeros(n + 1)
+  let i = 0
+  while i < n do
+    let ins = vec_get(code, i)
+    let targets = []
+    if ins[0] == "jump" then
+      let targets = [ins[1]]
+    elif ins[0] == "branch" then
+      let targets = [ins[2], ins[3]]
+    elif ins[0] == "cmpbranch" then
+      let targets = [ins[5], ins[6]]
+    end
+    let t = 0
+    while t < list_len(targets) do
+      let l = targets[t]
+      if l < vec_len(label_at) then
+        let j = vec_get(label_at, l)
+        if (j >= 0) and (j <= i) then
+          vec_set(delta, j, vec_get(delta, j) + 1)
+          vec_set(delta, i + 1, vec_get(delta, i + 1) - 1)
+        end
+      end
+      let t = t + 1
+    end
+    let i = i + 1
+  end
+  let weight = xv_zeros(nslots)
+  let depth = 0
+  let i = 0
+  while i < n do
+    let depth = depth + vec_get(delta, i)
+    let w = 0
+    if depth > 0 then
+      let w = 1
+    end
+    let d = 1
+    while (d < depth) and (d < 4) do
+      let w = w * 10
+      let d = d + 1
+    end
+    let ins = vec_get(code, i)
+    let op = ins[0]
+    let used = xv_value_reads(ins)
+    if op == "cmpbranch" then
+      let used = [ins[3], ins[4]]
+    end
+    let u = 0
+    while u < list_len(used) do
+      if value_class(used[u]) == 2 then
+        xv_weigh(weight, used[u], w)
+      end
+      let u = u + 1
+    end
+    if xv_writes_slot(op) and (op != "nop") and (op != "cmpbranch") then
+      xv_weigh(weight, ins[1], w)
+    end
+    let i = i + 1
+  end
+  let names = xv_save_regs()
+  let k = 0
+  while k < list_len(names) do
+    let best = 0 - 1
+    let s = 0
+    while s < nslots do
+      if (vec_get(regs, s) == "") and (vec_get(weight, s) > 0) then
+        if (best < 0) or (vec_get(weight, s) > vec_get(weight, best)) then
+          let best = s
+        end
+      end
+      let s = s + 1
+    end
+    if best < 0 then
+      return regs
+    end
+    vec_set(regs, best, names[k])
+    let k = k + 1
+  end
+  return regs
+end
+
+# The registers regs uses, in xv_save_regs's order.
+make a function called xv_regs_used takes regs returns used
+  let names = xv_save_regs()
+  let used = []
+  let k = 0
+  while k < list_len(names) do
+    if v2_contains(vec_to_list(regs), names[k]) then
+      let used = list_push(used, names[k])
+    end
+    let k = k + 1
+  end
+  return used
+end
+
+# Where the k-th saved register is kept: below the slots.
+make a function called xv_save_at takes nslots, k returns mem
+  return "[rbp-" + (16 * nslots + 8 + 8 * k) + "]"
+end
+
+make a function called xv_restore_regs takes b, used, nslots returns done
+  let k = 0
+  while k < list_len(used) do
+    xv_line(b, "mov " + used[k] + ", " + xv_save_at(nslots, k))
+    let k = k + 1
+  end
+  return true
+end
+
+# N for an operand that is exactly [rbp-N], else -1.
+make a function called xv_rbp_offset takes operand returns n
+  let len = operand.length
+  if (len < 7) or (not str_starts_with(operand, "[rbp-")) or (char_code(operand, len - 1) != 93) then
+    return 0 - 1
+  end
+  let n = 0
+  let i = 5
+  while i < len - 1 do
+    let c = char_code(operand, i)
+    if (c < 48) or (c > 57) then
+      return 0 - 1
+    end
+    let n = n * 10 + (c - 48)
+    let i = i + 1
+  end
+  return n
+end
+
+# For a frame offset, [register, true for the data word] when it is the
+# data word of a slot in a register, or the type word of one whose type word
+# is always 2 (implied); else []. Slot s's data word is at 16s + 8 and its
+# type word at 16s + 16 (xv_d, xv_t), so (n - 8) / 16, rounded down, is s
+# for both.
+make a function called xv_reg_word takes n, regs, implied, nslots returns r
+  if n < 8 then
+    return []
+  end
+  let s = word_shr(n - 8, 4)
+  let data = word_and(n, 15) == 8
+  if (s < 0) or (s >= nslots) or (vec_get(regs, s) == "") then
+    return []
+  end
+  if (not data) and (not vec_get(implied, s)) then
+    return []
+  end
+  return [vec_get(regs, s), data]
+end
+
+# One line, rewritten for the slots in registers: [keep, text]. A slot's
+# words are reached by three forms only, mov R, [rbp-N]; mov [rbp-N], R; and
+# push qword [rbp-N]. The data word becomes the register; a read of an
+# implied type word is 2, and a write of it goes. A line naming such a word
+# any other way is kept, marked, so the assembler refuses it and the build
+# fails naming it.
+make a function called xv_reg_line takes line, regs, implied, nslots returns r
+  let len = line.length
+  let k = 0
+  while (k < len) and (char_code(line, k) == 32) do
+    let k = k + 1
+  end
+  let lead = substr(line, 0, k)
+  let body = substr(line, k, len - k)
+  if str_starts_with(body, "push qword ") then
+    let w = xv_reg_word(xv_rbp_offset(substr(body, 11, body.length - 11)), regs, implied, nslots)
+    if list_len(w) == 0 then
+      return [true, line]
+    end
+    if w[1] then
+      return [true, lead + "push " + w[0]]
+    end
+    return [true, lead + "push 2"]
+  end
+  if str_starts_with(body, "mov ") then
+    let rest = substr(body, 4, body.length - 4)
+    let c = 0
+    while (c + 1 < rest.length) and (not ((char_code(rest, c) == 44) and (char_code(rest, c + 1) == 32))) do
+      let c = c + 1
+    end
+    if c + 1 < rest.length then
+      let dst = substr(rest, 0, c)
+      let src = substr(rest, c + 2, rest.length - c - 2)
+      let ws = xv_reg_word(xv_rbp_offset(src), regs, implied, nslots)
+      let wd = xv_reg_word(xv_rbp_offset(dst), regs, implied, nslots)
+      if (list_len(ws) > 0) and (xv_rbp_offset(dst) < 0) then
+        if ws[1] then
+          return [true, lead + "mov " + dst + ", " + ws[0]]
+        end
+        return [true, lead + "mov " + dst + ", 2"]
+      end
+      if (list_len(wd) > 0) and (xv_rbp_offset(src) < 0) and (not str_contains(src, "[")) then
+        if wd[1] then
+          return [true, lead + "mov " + wd[0] + ", " + src]
+        end
+        return [false, ""]
+      end
+    end
+  end
+  # any other line naming a local in a register
+  let i = 0
+  while i < len do
+    if char_code(line, i) == 91 then
+      let e = i
+      while (e < len) and (char_code(line, e) != 93) do
+        let e = e + 1
+      end
+      if e < len then
+        if list_len(xv_reg_word(xv_rbp_offset(substr(line, i, e - i + 1)), regs, implied, nslots)) > 0 then
+          return [true, lead + "x64_register_local_in_an_unknown_form " + body]
+        end
+      end
+      let i = e
+    end
+    let i = i + 1
+  end
+  return [true, line]
+end
+
+# A function's text with its slots in registers (xv_reg_line), read with
+# the cursor so the scan is linear whatever characters a comment holds;
+# lines with no [ are copied as they stand.
+make a function called xv_reg_text takes text, regs, implied, nslots returns out
+  let h = str_intern(text)
+  let len = sc_len(h)
+  let b = sb_new()
+  let copied = 0
+  let start = 0
+  let bracket = false
+  let i = 0
+  while i <= len do
+    let c = sc_code(h, i)
+    if c == 91 then
+      let bracket = true
+    end
+    if (c == 10) or (c < 0) then
+      if bracket then
+        let r = xv_reg_line(sc_substr(h, start, i - start), regs, implied, nslots)
+        sb_push(b, sc_substr(h, copied, start - copied))
+        if r[0] then
+          sb_push(b, r[1])
+          if c == 10 then
+            sb_push(b, xv_nl())
+          end
+        end
+        let copied = i + 1
+      end
+      let start = i + 1
+      let bracket = false
+    end
+    let i = i + 1
+  end
+  if copied < len then
+    sb_push(b, sc_substr(h, copied, len - copied))
+  end
+  return sb_str(b)
+end
+
 # facts: the program facts. callees: [name, lo, hi] for each function func
 # calls whose result is an int (xv_result_range, from its summary).
 make a function called xv_fn_asm takes func, facts, callees returns asm
@@ -2661,7 +3010,23 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
   let b = sb_new()
   let name = ir_fn_name(func)
   let nslots = ir_fn_nslots(func)
-  let frame_bytes = 16 * nslots
+  let kinds = xv_kind_analysis(func, callees, plus_events)
+  let inline = kinds[0]
+  let known = kinds[1]
+  let plain_branch = kinds[2]
+  let always = kinds[3]
+  let fits = kinds[4]
+  # what is emitted: the ownership stage's moves through inline temporaries gone
+  let code = xv_fuse(func, inline, known, fits)
+  # slots in registers, each register saved below the slots
+  let regs = xv_reg_slots(func, code)
+  let implied = kinds[5]
+  let saved = xv_regs_used(regs)
+  let save_bytes = 8 * list_len(saved)
+  if word_and(save_bytes, 15) != 0 then
+    let save_bytes = save_bytes + 8
+  end
+  let frame_bytes = 16 * nslots + save_bytes
   let sym = xv_sym(name)
   sb_push(b, "global " + sym + xv_nl())
   sb_push(b, sym + ":" + xv_nl())
@@ -2679,6 +3044,11 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
     end
     xv_line(b, "sub rsp, " + left)
   end
+  let k = 0
+  while k < list_len(saved) do
+    xv_line(b, "mov " + xv_save_at(nslots, k) + ", " + saved[k])
+    let k = k + 1
+  end
   let p = 0
   while p < ir_fn_nparams(func) do
     xv_line(b, "mov rax, [rbp+" + (16 + 16 * p) + "]")
@@ -2688,16 +3058,8 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
     let p = p + 1
   end
   let data = sb_new()
-  let kinds = xv_kind_analysis(func, callees, plus_events)
-  let inline = kinds[0]
-  let known = kinds[1]
-  let plain_branch = kinds[2]
-  let always = kinds[3]
-  let fits = kinds[4]
   let instrs = ir_fn_instrs(func)
   let label_at = xv_label_index(instrs)
-  # what is emitted: the ownership stage's moves through inline temporaries gone
-  let code = xv_fuse(func, inline, known, fits)
   let i = 0
   while i < vec_len(code) do
     let ins = vec_get(code, i)
@@ -2807,6 +3169,7 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
     elif op == "return" then
       xv_line(b, "mov rax, " + xv_t(ins[1]))
       xv_line(b, "mov rdx, " + xv_d(ins[1]))
+      xv_restore_regs(b, saved, nslots)
       xv_line(b, "leave")
       xv_line(b, "ret")
     elif op == "retain" then
@@ -2833,6 +3196,7 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
     elif op == "unwind" then
       xv_line(b, "mov rax, 16")
       xv_line(b, "mov rdx, 0")
+      xv_restore_regs(b, saved, nslots)
       xv_line(b, "leave")
       xv_line(b, "ret")
     elif op == "move" then
@@ -2844,6 +3208,11 @@ make a function called xv_fn_asm takes func, facts, callees returns asm
       xv_line(b, "mov " + xv_t(ins[2]) + ", rax")
     end
     let i = i + 1
+  end
+  if list_len(saved) > 0 then
+    let text = xv_reg_text(sb_str(b), regs, implied, nslots)
+    let b = sb_new()
+    sb_push(b, text)
   end
   let d = sb_str(data)
   if d.length > 0 then
