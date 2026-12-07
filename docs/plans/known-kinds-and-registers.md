@@ -333,6 +333,22 @@ Steps 1 to 3 go ahead as far as keeping ints in registers proves feasible.
   `wasm.patlang`, the interpreter, `ct.patlang`, `bootstrap/ir_reader.py` and
   `bootstrap/ir_wasm.py`, and the installed compiler must know it before the
   runtime uses it. Is a fifth constant-time mark acceptable?
+
+  Done 2026-12-06. `ct_secret_word(x)` gives x's data word, as `value_data`
+  does, so it is one of the runtime's own primitives; the check takes what it
+  gives as a secret raw word. `rt_modw_secret` is gone: `rt_modw_of_int` and
+  `rt_mod_int_like` call the primitive. Cycles a call, cheapest of four paired
+  runs (machine at 35% load):
+
+  | | with the cell | `ct_secret_word` |
+  |---|---|---|
+  | `mod_make(i, 2^62)` | 1,012 | 380 |
+  | `mod_make(i, 256)` | 862 | 338 |
+  | `mod_make(i, 2^64)` | 2,377 | 1,849 |
+  | `rt_modw_of_int(62, i)` | 632 | 237 |
+
+  The saving, about 630 cycles, is more than the 450 estimated from the
+  cell's allocation and free alone.
 - **Registering a vec lazily.** A vec can close a cycle only once it holds a
   heap value, so it could join the registry then. Registration is about 820
   of a vec's 2,870 cycles made and dropped, but the inline `vec_set` and

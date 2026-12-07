@@ -86,9 +86,23 @@ reals, about 1,700 to 2,000 cycles, until 2026-12-03 (`vi_bigint_eq_cost`).
 An operator is a method of its left operand's class: `3 + 5` sends `+` to
 3 with argument 5. Each of `<`, `>`, `<=` and `>=` is sent as itself: an
 object's class defines the ones it uses, and one it does not define stops the
-program naming the operator and the class. `==` and `!=` are never sent to a
+program naming the operator and the class.
+
+An object on the right of `+`, `-`, `*`, `/`, `<`, `>`, `<=` or `>=` is sent
+the operator when the left operand is a built-in value, or an object whose
+class does not define it, and the right operand's class declares the operator
+on the right: `make a function called * on the right takes self, left`. For
+`2 * q`, q's `* on the right` is called with q and 2. Nothing is reordered: the
+method knows it is on the right and computes `left * self` itself, so an
+algebra whose `*` does not commute stays correct, and `10 - c` is not taken for
+`c - 10`. When the left operand's class defines the operator, it is sent there
+as before, whatever the right's class declares; when neither applies, the
+operator is done on built-in values, or stops, as before. (Added 2026-12-06,
+for the units package.)
+
+`==` and `!=` are never sent to a
 class, since objects compare by identity (1.5), and a class declaring a method
-by either name is refused before anything runs. A float NaN is ordered against
+by either name, on the right or not, is refused before anything runs. A float NaN is ordered against
 nothing, itself included: every comparison with one is false, but `!=`, which
 is true. A method's declaration may name events it raises. They
 are ordinary PatLang events: named where declared, raised and handled as
@@ -406,9 +420,10 @@ the ends. An interval prints as `[lo,hi]` and stays an interval when its ends ar
 - The name `unit` in a program is that value, unless the program binds `unit` itself, as a
   parameter or with `let`.
 - The primitives that read or write memory (`mem_load`, `mem_store` and the rest), make or take
-  apart a value's words (`value_make`, `value_data`, `value_type_word`), or reach the system or
-  the runtime's state (`extern_call`, `extern_call_float`, `atomic_add`, `runtime_state`,
-  `thread_entry_address`, `closure_call_unchecked`, `runtime_functions_by_name`), and every
+  apart a value's words (`value_make`, `value_data`, `ct_secret_word`, `value_type_word`), or
+  reach the system or the runtime's state (`extern_call`, `extern_call_float`, `atomic_add`,
+  `runtime_state`, `thread_entry_address`, `closure_call_unchecked`,
+  `runtime_functions_by_name`), and every
   function named `rt_` that the runtime declares and the program does not, belong to the
   runtime: only a file declaring `quiet_operators()` calls one, or names one as a by-name
   argument. Anywhere else the build is refused, naming each, before anything runs; the
@@ -1093,8 +1108,9 @@ where the time taken can depend on a modint's residue (1.14):
   a test of a modint's class does not lead it into the string or list code beside it. A
   modint is a secret word or points to a block holding a secret, so a value that is neither is
   not a modint. The
-  runtime marks what the IR cannot show itself: where a modint's block is made, what is
-  computed from the modulus, a residue leaving the class, and memory being freed or released,
+  runtime marks what the IR cannot show itself: where a modint's block is made, an int
+  becoming the residue of a modint held as a word (`ct_secret_word(x)`, which gives x's data
+  word and makes it a secret raw word), what is computed from the modulus, a residue leaving the class, and memory being freed or released,
   which reads only blocks' counts and headers and the type words of what they hold. A list's
   length, count and room, and an element's type word, are
   public too: they depend on how the list was used and on its elements' classes, never on
@@ -1104,10 +1120,12 @@ where the time taken can depend on a modint's residue (1.14):
   secrecy that kind can carry, so a callee's `require` rules out the kinds it does not take.
 - **What is not known.** An element read from a list, a vec or another cell is known only as
   some value, of any class. Arithmetic on it may be string or list arithmetic as far as the
-  check can tell, and a secret reaching that code is reported. A program settles an
-  element's class by reading it through `mod_make(x, shape)`, whose `require` admits only
-  integers and modints, as the `sha512` and `curve25519` packages (`packages/`)
-  do.
+  check can tell, and a secret reaching that code is reported. That holds on either side of
+  an operator: such a value on the right of a secret may be an object, sent the secret as
+  its `on the right` method's argument (1.4). A big integer literal is known as little. A
+  program settles an element's class by reading it through `mod_make(x, shape)`, whose
+  `require` admits only integers and modints, as the `sha512`, `curve25519` and `tls`
+  packages (`packages/`) do.
 - **What is reported.** A branch (`if`, `while`, `and`, `or`, `match`) deciding on a secret,
   except one whose one side stops the program; an address computed from a secret, as a list,
   string or memory index; `+`, `-`, `*`, `/`, `%` or unary `-` on a secret integer, whose time

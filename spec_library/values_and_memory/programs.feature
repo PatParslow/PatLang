@@ -131,8 +131,13 @@ Feature: what functions, commands and includes give (spec 1.13)
     When objects of each are compared
     Then <= is sent as itself, a > b goes to a's class, and > on the class with only < stops the program naming > and the class
 
+  Scenario: an operator the left operand does not take goes to the right operand's method on the right
+    Given a class defining *, and * - / + < >= on the right, a class defining no *, and a class defining *
+    When a number, a string and objects of each are put on the left of an object of the first
+    Then each goes to the first class's method on the right with the left operand, which computes left OP self itself, and an object whose class defines the operator keeps it
+
   Scenario: a method named == is refused
-    Given a class declaring a method named ==
+    Given a class declaring a method named ==, and one declaring == on the right
     When the program is built or interpreted
     Then it is refused before anything runs, saying objects compare by identity
 

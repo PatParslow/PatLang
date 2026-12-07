@@ -60,3 +60,8 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     Given ChaCha20's quarter round on modints modulo 2^32, and a program with an if on such a modint's low bit
     When the constant-time check reads each
     Then it reports nothing in the round and exits 0, and reports the branch and exits 1
+
+  Scenario: a word marked secret with ct_secret_word is the same word, followed as a secret
+    Given a program that marks the int 42 secret with ct_secret_word, and prints "the same" if it is still 42 and "even" if its low bit is 0
+    When it runs, and when the constant-time check reads it
+    Then it prints both, and the check reports a branch deciding on a secret and exits 1

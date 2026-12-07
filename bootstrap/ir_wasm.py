@@ -754,7 +754,7 @@ class Module:
             b.i64(0xFFFFFFFF)
             b.op(I64_AND)
             return self.set_int(d)
-        if pname == "value_data":
+        if pname in ("value_data", "ct_secret_word"):
             b.get(self.D(args[0]))
             return self.set_int(d)
         if pname == "value_type_word":

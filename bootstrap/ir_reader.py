@@ -456,7 +456,7 @@ class FnGen:
             c.mov_imm(RCX, 0xFFFFFFFF)
             c.alu("and", RAX, RCX)
             return self.store_int(d)
-        if name == "value_data":
+        if name in ("value_data", "ct_secret_word"):
             self.load_d(RAX, args[0])
             return self.store_int(d)
         if name == "value_type_word":
