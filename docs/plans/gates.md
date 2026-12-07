@@ -247,7 +247,7 @@ finished.
 
 - **The packages' specs are suites,** `pkg_deflate`, `pkg_zip`, `pkg_sha256`,
   `pkg_resolve` and `pkg_trust` (and since then `pkg_sha512`, `pkg_curve25519`,
-  `pkg_tls`, `pkg_port_marshal`, `pkg_file_marshal`, `pkg_text_structure`,
+  `pkg_tls`, `pkg_port_marshal`, `pkg_file_marshal`, `pkg_text_structure`, `pkg_units`,
   `pkg_installer`, and `pkg_tools`, which builds the `pkg` tool and drives it):
   each package's `spec/run_spec.patlang` on the
   interpreter, which lists its feature files with `--list` (`run_suite`) and
