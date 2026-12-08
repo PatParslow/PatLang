@@ -30,7 +30,7 @@ Feature: a program with bounded live data runs in bounded memory (spec 1.6)
     Then no loop's peak memory grows
 
   Scenario: values that hold each other are freed when nothing else holds them
-    Given loops of N iterations that each make and drop two objects holding each other, a vec holding itself, an object holding a list of objects that hold it, and a closure in the vec it captured
+    Given loops of N iterations that each make and drop two objects holding each other, a vec holding itself by vec_push, vec_set or vec_extend, an object holding a list of objects that hold it, and a closure in the vec it captured
     When each runs for N and for 10N iterations, and a pair of objects holding each other is kept throughout
     Then no loop's peak memory grows, and the pair kept is still whole
 

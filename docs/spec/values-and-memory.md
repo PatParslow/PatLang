@@ -196,8 +196,12 @@ any event is (`emit`, `when`), with nothing specific to operators.
 - Values that hold each other (two objects each in a field of the other, a vec
   that holds itself, a closure in the vec it captured) are freed too, once
   nothing else holds any of them, though not at once: the runtime looks for
-  them each time the number of objects, vecs and rule stores has doubled, and
-  only while no thread but the first is running.
+  them each time the number of objects, vecs and rule stores it tracks has
+  doubled, and only while no thread but the first is running. A vec is tracked
+  only from when it is first given a value that holds values (a list, a vec, a closure, a
+  rule store or an object, by `vec_push`, `vec_set` or `vec_extend`): a vec of
+  ints and strings can lead to nothing that leads back to it, and costs the
+  collector nothing.
 - **Named objects** (`new` with a name) are the one exception: they live
   until `object_delete`, which frees them and releases what they hold. Finding
   one by its name takes about the same time however many there are. A repeated

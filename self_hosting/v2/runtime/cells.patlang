@@ -155,17 +155,41 @@ end
 
 # ---- vecs ----
 
+# A vec joins the cycle collector's registry only once it is given a value
+# that holds values (rt_vec_admit): until then it can lead to nothing that
+# leads back to it. Its place in the registry, at 40, is -1 until it joins.
 make a function called vec_new returns v
   let block = rt_alloc(32)
   mem_store(block, 16, 0)
   mem_store(block, 24, 0)
   mem_store(block, 32, 0)
-  mem_store(block, 40, 0)
+  mem_store(block, 40, 0 - 1)
   mem_init_value(block, 16, [])
   let v = value_make(4294967308, block)
-  rt_cycle_register(4294967308, block)
   ensure (value_class(v) == 12) and (vec_len(v) == 0)
   return v
+end
+
+# Vec v's block joins the registry if it has not and x holds values. Called
+# by a writer while it holds v for writing (or, from the compiled inline
+# vec_set and vec_push, while no second thread exists: x64.patlang,
+# xv_write_inline), with x already in place, so a collection the
+# registration starts sees the vec whole.
+make a function called rt_vec_admit takes v, x returns r
+  require (value_class(v) == 12) and value_live(x)
+  # The block's address depends on where it was allocated, and x's type word
+  # on its class alone, so both are public, as in rt_release: a secret x
+  # given to the vec decides nothing here.
+  let block = value_data(v)
+  ct_public(block)
+  let tw = value_type_word(x)
+  ct_public(tw)
+  if (mem_load(block, 40) < 0) and rt_cycle_holder(tw) then
+    rt_cycle_register(4294967308, block)
+  end
+  let r = 0
+  ensure r == 0
+  return r
 end
 
 # The vec's list taken out (the vec holds unit meanwhile), so its count is
@@ -177,6 +201,7 @@ make a function called vec_push takes v, x returns r
   let l = mem_take_value(block, 16)
   let l = list_push(l, x)
   mem_init_value(block, 16, l)
+  rt_vec_admit(v, x)
   rt_cell_write_end(block + 32, e)
   let r = v
   ensure value_class(r) == 12
@@ -190,6 +215,7 @@ make a function called vec_set takes v, i, x returns r
   let l = mem_take_value(block, 16)
   let l = list_set(l, i, x)
   mem_init_value(block, 16, l)
+  rt_vec_admit(v, x)
   rt_cell_write_end(block + 32, e)
   let r = v
   ensure value_class(r) == 12
@@ -257,6 +283,11 @@ make a function called vec_extend takes v, items returns r
   end
   mem_store(lb, 16, n + m)
   mem_init_value(block, 16, l)
+  let k = 0
+  while (k < m) and (mem_load(block, 40) < 0) do
+    rt_vec_admit(v, mem_load_value(src, 32 + 16 * k))
+    let k = k + 1
+  end
   rt_cell_write_end(block + 32, e)
   let r = v
   ensure value_class(r) == 12

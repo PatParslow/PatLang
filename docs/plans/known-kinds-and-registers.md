@@ -349,10 +349,14 @@ Steps 1 to 3 go ahead as far as keeping ints in registers proves feasible.
 
   The saving, about 630 cycles, is more than the 450 estimated from the
   cell's allocation and free alone.
-- **Registering a vec lazily.** A vec can close a cycle only once it holds a
-  heap value, so it could join the registry then. Registration is about 820
-  of a vec's 2,870 cycles made and dropped, but the inline `vec_set` and
-  `vec_push` would then have to register on a heap store, which puts a
-  runtime call back on their path for heap values. Worth it only if vecs of
-  ints are made in large numbers; steps 1 and 2 above make the registration
-  itself cheaper anyway.
+- **Registering a vec lazily (done).** A vec can close a cycle only once it
+  holds a value that holds values, so it joins the registry then
+  (`rt_vec_admit` in `cells.patlang`, called by `vec_push`, `vec_set` and
+  `vec_extend`; its index at 40 is -1 until it joins). The inline `vec_set`
+  and `vec_push` store the value, then call `rt_vec_admit` only when the vec
+  is not registered and the value holds values, so a vec of ints or strings
+  never registers. A vec of ints made and dropped went from about 3,100 to
+  2,700 cycles; one given a list costs about what it did (3,750 to 4,100,
+  within the noise of a machine at 35% load), where sending that first push
+  to the runtime's `vec_push` had cost about 420 more.
+  (`rt_vec_registry`, `ownership.feature`.)

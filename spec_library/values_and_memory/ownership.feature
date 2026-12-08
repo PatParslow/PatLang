@@ -52,6 +52,11 @@ Feature: five ownership rules, and no others (spec 2.2)
     When their generated code is inspected
     Then the int locals are in registers, a loop over ints reaches no slot in the frame, the function with none saves none, and they print what they did
 
+  Scenario: a vec joins the cycle registry only once it holds a value that holds values
+    Given vecs given ints and strings, an object, a list holding an object by vec_set, and such a list by vec_extend, then dropped
+    When the cycle collector's registry is counted after each
+    Then the vec of ints and strings adds nothing, each of the others adds one, once however often it is given such values, and dropping them all leaves the registry as it was
+
   Scenario: every ownership fact the compiler uses comes from these rules
     Given the compiler's source
     When it is searched for lists of runtime function names
