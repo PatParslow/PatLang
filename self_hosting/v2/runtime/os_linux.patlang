@@ -1129,6 +1129,23 @@ make a function called try_rename_file takes from, to returns ok
   return ok
 end
 
+# Asks the system to put the file's contents, or the directory's entries, on
+# the disk (spec 1.13): whether it did. A file or directory opened O_RDONLY
+# (with O_CLOEXEC) can be given to fsync.
+make a function called file_sync takes path returns ok
+  require value_class(path) == 8
+  let fd = rt_lx_open(path, 524288, 0)
+  if fd < 0 then
+    let ok = false
+    ensure value_class(ok) == 1
+    return ok
+  end
+  let ok = not rt_lx_failed(extern_call("LINUX", "syscall", 74, fd))
+  rt_lx_close(fd)
+  ensure value_class(ok) == 1
+  return ok
+end
+
 make a function called read_line returns line
   let cell = rt_alloc(8)
   let b = sb_new()
@@ -1984,8 +2001,10 @@ make a function called rt_poll_readable takes socks, ms returns hit
   return hit
 end
 
-make a function called rt_bind_listen takes sock, port returns actual
-  require (value_class(sock) == 2) and (value_class(port) == 2)
+# Binds and listens on 127.0.0.1, or on every address when anywhere: the port
+# it got, or -1 when the address is in use, -2 on any other failure.
+make a function called rt_bind_listen takes sock, port, anywhere returns actual
+  require (value_class(sock) == 2) and (value_class(port) == 2) and (value_class(anywhere) == 1)
   # SOL_SOCKET, SO_REUSEADDR: a port whose listener has ended is free, as on
   # Windows, though a connection it closed first waits a minute in TIME_WAIT;
   # a port another socket listens on is still refused (EADDRINUSE)
@@ -1994,6 +2013,10 @@ make a function called rt_bind_listen takes sock, port returns actual
   extern_call("LINUX", "syscall", 54, sock, 1, 2, one + 16, 4)
   rt_free(one)
   let addr = rt_sockaddr(127, 0, 0, 1, port)
+  if anywhere then
+    rt_free(addr)
+    let addr = rt_sockaddr(0, 0, 0, 0, port)
+  end
   let bound = extern_call("LINUX", "syscall", 49, sock, addr + 16, 16)
   if rt_lx_failed(bound) then
     rt_free(addr)
@@ -2024,8 +2047,22 @@ end
 
 make a function called rt_accept_waiting takes sock, port, what returns id
   require (value_class(sock) == 2) and (value_class(port) == 2) and (value_class(what) == 8)
-  # accept4 with SOCK_CLOEXEC; EAGAIN when no client is waiting
-  let got = extern_call("LINUX", "syscall", 288, sock, 0, 0, 524288)
+  # accept4 with SOCK_CLOEXEC; EAGAIN when no client is waiting. A peer from
+  # another machine is closed, as if none had been waiting, unless the program
+  # allows incoming connections (rt_peer_refused).
+  let peer = rt_sockaddr(0, 0, 0, 0, 0)
+  let size = rt_alloc(8)
+  mem_store(size, 16, 16)
+  let got = extern_call("LINUX", "syscall", 288, sock, peer + 16, size + 16, 524288)
+  rt_free(size)
+  let refused = (not rt_lx_failed(got)) and rt_peer_refused(peer)
+  rt_free(peer)
+  if refused then
+    rt_lx_close(got)
+    let id = 0 - 1
+    ensure id >= 0 - 1
+    return id
+  end
   if rt_lx_failed(got) then
     if (0 - got) != 11 then
       # closed by tcp_unlisten since the caller looked it up
@@ -2307,12 +2344,14 @@ make a function called os_udp_close takes fd returns done
   return done
 end
 
-make a function called tcp_try_listen takes port returns actual
-  require (value_class(port) == 2)
+# A listener on 127.0.0.1, or on every address when anywhere (net.patlang's
+# tcp_try_listen and tcp_try_listen_incoming): its port, or -1 when in use.
+make a function called rt_listen_on takes port, anywhere, what returns actual
+  require (value_class(port) == 2) and (value_class(anywhere) == 1) and (value_class(what) == 8)
   let sock = rt_socket()
-  let actual = rt_bind_listen(sock, port)
+  let actual = rt_bind_listen(sock, port, anywhere)
   if actual == 0 - 2 then
-    let actual = rt_net_fail("tcp_try_listen: bind " + port + ": failed")
+    let actual = rt_net_fail(what + ": bind " + port + ": failed")
     ensure (actual >= 0 - 1) and (actual < 65536)
     return actual
   end

@@ -150,13 +150,12 @@ three hours on a 20-core machine (`docs/plans/gates.md`).
   can, and open TCP connections. Run only programs you trust.
 - **Native builds are x64 only**, for Windows and (with `--linux`) Linux. Other
   systems can run the WebAssembly builds.
-- **No connections from other machines.** A listener binds 127.0.0.1 only. A
-  program can connect out to another machine once it calls `tcp_allow_remote()`
-  (spec 1.8).
-- **No flush to the disk.** A file written survives the program's crash, but
-  not a power cut (spec 1.13).
-
-`random_bytes(n)` gives bytes from the system's random source, fit for keys.
+A file written survives the program's crash; `file_sync(path)` puts it on the
+disk, so that it survives a power cut too (spec 1.13). `random_bytes(n)` gives bytes from the system's random source, fit for keys.
+TCP stays on the machine unless a program declares otherwise:
+`tcp_allow_remote()` lets it connect out to other machines, and
+`tcp_allow_incoming()` lets a listener made with `tcp_listen_incoming(port)`
+take connections from them (spec 1.8).
 
 ## Layout
 

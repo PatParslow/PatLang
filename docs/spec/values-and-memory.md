@@ -257,8 +257,8 @@ running it.
   program stops (98) saying so; it is never left with corrupted memory. Whether two threads
   meet depends on timing, so a program that shares one without taking turns may run or may
   stop: give each worker its own and merge afterwards. The language has no lock.
-- TCP is on this machine only. A listener binds 127.0.0.1 itself, not every address, and while
-  it holds the port Windows refuses another socket binding 127.0.0.1 on it, from this process
+- TCP is on this machine only unless the program declares otherwise. A listener binds
+  127.0.0.1 itself, not every address, and while it holds the port Windows refuses another socket binding 127.0.0.1 on it, from this process
   or another, even one that sets `SO_REUSEADDR` (checked 2026-11-17). `tcp_unlisten(port)`
   closes the program's listener on a port, and the port is free at once; a port the program
   is not listening on stops it, saying so. A thread waiting on that listener finds it gone
@@ -278,7 +278,16 @@ running it.
   wait_ms)` asks one DNS server over UDP for a name's A records, following a CNAME the
   answer gives, and gives `[]` for a name the server says is not there or when no answer
   comes within `wait_ms`, twice. Both stop a program that has not declared
-  `tcp_allow_remote()`. IPv6 is not covered. `trust_roots()` gives the system's trusted
+  `tcp_allow_remote()`. A program that declares `tcp_allow_incoming()` (for its world)
+  takes connections from other machines on a listener made with `tcp_listen_incoming(port)`
+  or `tcp_try_listen_incoming(port)`, which bind every address; either stops a program that
+  has not declared it. `tcp_listen` and `tcp_try_listen` bind 127.0.0.1 whatever is
+  declared, so a port held on 127.0.0.1 (the signals package's) is never shared with a
+  listener on every address, which Windows would allow. `tcp_disallow_incoming()` switches
+  it off: no more such listeners, and one already listening closes a connection from
+  another machine as it accepts it, as if none had come. A peer is on this machine when its
+  address is `127.x.x.x`; a connection to one of the machine's other addresses comes from
+  that address, and counts as from another machine. IPv6 is not covered. `trust_roots()` gives the system's trusted
   root certificates, each a `bytes` holding one DER certificate: on Windows the ROOT store
   (CRYPT32), on Linux the first of `/etc/ssl/certs/ca-certificates.crt`,
   `/etc/pki/tls/certs/ca-bundle.crt` and `/etc/ssl/cert.pem` there is, its PEM decoded; `[]`
@@ -542,6 +551,13 @@ the ends. An interval prints as `[lo,hi]` and stays an interval when its ends ar
   leave 800 whole lines. Neither flushes to the disk itself, so a write the system has taken
   survives the program's end or crash, but not a power cut. In a browser there are no files
   and both give `false`.
+- `file_sync(path)` asks the system to put a file's contents on the disk, or a directory's
+  entries, so that a file made or renamed in it is there after a power cut, and gives whether
+  it did: `false` for a path that is not there (`FlushFileBuffers` on Windows, `fsync` on
+  Linux). A write that must survive a power cut is followed by `file_sync` of the file, and
+  a file made or renamed into place by `file_sync` of its directory too. The WASM host with
+  `--real-files` syncs a file but gives `false` for a directory; in a browser it gives
+  `false`.
 - A thread that the system cannot start stops the program, saying so, rather than giving
   `unit` as its result. A pipe that cannot be made is a program that cannot start:
   `exec_capture` gives `""`, as for any program that cannot start, and `exec_capture_io`

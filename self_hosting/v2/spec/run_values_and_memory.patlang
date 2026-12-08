@@ -641,6 +641,71 @@ make a function called st_pg_tcp_remote takes ctx returns ok
   return a and b and c and d and e
 end
 
+# An IPv4 address of the machine the engine runs on other than 127.x.x.x, or
+# "" when it has none: under WSL its own (hostname -I), on Windows the first
+# one Get-NetIPAddress lists in the Preferred state.
+make a function called vm_outside_address takes engine returns addr
+  let out = ""
+  if engine == "linux" then
+    let r = exec_capture_io("wsl", ["-d", "Ubuntu-24.04", "-e", "hostname", "-I"], "", 10000)
+    let out = r[0]
+  else
+    let r = exec_capture_io("powershell", ["-NoProfile", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { ($_.IPAddress -notlike '127.*') -and ($_.AddressState -eq 'Preferred') } | ForEach-Object { $_.IPAddress }"], "", 20000)
+    let out = r[0]
+  end
+  # the first word of four runs of digits between three dots, not 127.x.x.x
+  let bytes = bytes_to_list(bytes_from_str(out))
+  let w = sb_new()
+  let dots = 0
+  let run = 0
+  let ok = true
+  let i = 0
+  while i <= list_len(bytes) do
+    let ch = 32
+    if i < list_len(bytes) then
+      let ch = bytes[i]
+    end
+    if (ch == 32) or (ch == 9) or (ch == 10) or (ch == 13) then
+      let word = sb_str(w)
+      if ok and (dots == 3) and (run > 0) and (not str_starts_with(word, "127.")) then
+        return word
+      end
+      let w = sb_new()
+      let dots = 0
+      let run = 0
+      let ok = true
+    else
+      if ch == 46 then
+        if run == 0 then
+          let ok = false
+        end
+        let dots = dots + 1
+        let run = 0
+      elif (ch >= 48) and (ch <= 57) then
+        let run = run + 1
+      else
+        let ok = false
+      end
+      sb_push(w, chr(ch))
+    end
+    let i = i + 1
+  end
+  return ""
+end
+
+make a function called st_pg_tcp_incoming takes ctx returns ok
+  let first = vm_run_on(ctx, vm_engine(), "rt_tcp_incoming", ["undeclared"])
+  let a = expect(ctx, "tcp_listen_incoming before tcp_allow_incoming() stops the program, saying so (got " + first + ")", str_contains(first, "tcp_listen_incoming: the program has not declared tcp_allow_incoming()") and (not str_contains(first, "not reached")), true)
+  let addr = vm_outside_address(vm_engine())
+  let b = expect(ctx, "this machine has an IPv4 address other than 127.x.x.x to connect from", addr != "", true)
+  if not b then
+    return false
+  end
+  let second = vm_run_on(ctx, vm_engine(), "rt_tcp_incoming", ["allowed", addr])
+  let c = expect(ctx, "from " + addr + ": the incoming listener takes it, a tcp_listen one cannot be reached; after tcp_disallow_incoming() it closes it, takes one from 127.0.0.1, and tcp_try_listen_incoming stops (got " + second + ")", str_starts_with(second, "true" + nl() + "false" + nl() + "false" + nl() + "true" + nl()) and str_contains(second, "tcp_try_listen_incoming: the program has not declared tcp_allow_incoming()") and (not str_contains(second, "not reached")), true)
+  return a and c
+end
+
 make a function called st_pg_tcp_read_status takes ctx returns ok
   return vm_expect(ctx, "tcp_read_status tells data, a wait and the peer's end apart", "rt_tcp_read_status", "[a, data]" + nl() + "[, wait]" + nl() + "[, end]" + nl() + "go")
 end
@@ -718,6 +783,10 @@ end
 
 make a function called st_pg_append_file takes ctx returns ok
   return vm_expect(ctx, "appended in order, bytes whole, 800 whole lines from 4 threads, false for a directory", "vi_append_file", "true" + nl() + "true" + nl() + "true" + nl() + "true" + nl() + "true" + nl() + "[0, 255, 10, 128, 7]" + nl() + "[true, true, true, true]" + nl() + "800" + nl() + "800" + nl() + "false")
+end
+
+make a function called st_pg_file_sync takes ctx returns ok
+  return vm_expect(ctx, "file_sync: true for the file and its directory, false for a missing path, the file whole", "vi_file_sync", "true" + nl() + "true" + nl() + "true" + nl() + "true" + nl() + "false")
 end
 
 make a function called st_pg_dir_files takes ctx returns ok
@@ -1613,7 +1682,7 @@ make a function called st_ea_no_include takes ctx returns ok
 end
 
 make a function called st_engines_agree takes ctx returns ok
-  let names = ["vi_unit", "vi_mod_reveal", "vi_syntax_token_names", "vi_bigint_div_scale", "vi_rational_exact", "vi_to_num_exact", "vi_max_min", "vi_ast", "vi_append_values", "rt_new_extra", "vi_shadow", "bm_named_many", "vo_member_by_name", "vi_bnot", "rt_bnot_float", "vi_index_modint", "rt_index_float", "rt_index_vec_text", "rt_index_set_float", "vi_to_int", "rt_to_int_fraction", "rt_to_int_infinite", "rt_to_int_text", "cc_tcp_unlisten", "rt_tcp_unlisten_unknown", "cc_tcp_wait_any", "rt_tcp_wait_any_unknown", "vi_no_return", "vi_exec_stderr", "rt_include", "vo_type_of", "vo_new_object", "vo_keeps_class", "vo_methods", "int_extremes", "int_mid", "int_leave_return", "int_below", "int_division", "int_mul_overflow", "ev_operator_method", "ev_raises", "ev_int_order", "ev_no_change", "ev_no_reentry", "ev_ordinary", "ev_no_handler", "ev_raises_result", "vi_list_set", "vi_list_push", "vi_list_eq", "vi_object_shared", "vi_get_absent", "vi_nothing_there", "vi_path_absolute", "vi_str_contains", "vi_object_eq", "vi_sb", "vi_vec", "vi_bool_array", "vi_closure_captures", "vi_fibers", "vi_threads", "vi_syntax", "vi_syntax_included", "rt_fiber_finished", "rt_fiber_no_fiber", "rt_thread_taken", "bm_named_kept", "vi_interval", "rt_interval_backwards", "rt_interval_div", "vi_let_giving_calls", "vi_logic_constants", "vi_logic_builtins", "vi_logic_decl", "rt_logic_compare_unbound", "rt_logic_not_unbound", "vi_vfs_exists", "vi_utf8_malformed", "vi_dir_files", "vi_append_file", "vi_nan_order", "vi_operator_dispatch", "vi_operator_right", "vi_clock_ms", "vi_glob_match", "vi_host_caps", "vi_not_precedence", "vi_call_any", "vi_plan_steps", "vi_solve_up_to", "rt_hosts", "vi_str_hash", "vi_bytes", "vi_bytes_index", "vi_bytes_hash", "vi_class_scale", "vi_fiber_scale", "vi_field_scale", "vi_store_forms", "vi_cpu_cycles", "vi_float_ops", "vi_console_dir"]
+  let names = ["vi_unit", "vi_mod_reveal", "vi_syntax_token_names", "vi_bigint_div_scale", "vi_rational_exact", "vi_to_num_exact", "vi_max_min", "vi_ast", "vi_append_values", "rt_new_extra", "vi_shadow", "bm_named_many", "vo_member_by_name", "vi_bnot", "rt_bnot_float", "vi_index_modint", "rt_index_float", "rt_index_vec_text", "rt_index_set_float", "vi_to_int", "rt_to_int_fraction", "rt_to_int_infinite", "rt_to_int_text", "cc_tcp_unlisten", "rt_tcp_unlisten_unknown", "cc_tcp_wait_any", "rt_tcp_wait_any_unknown", "vi_no_return", "vi_exec_stderr", "rt_include", "vo_type_of", "vo_new_object", "vo_keeps_class", "vo_methods", "int_extremes", "int_mid", "int_leave_return", "int_below", "int_division", "int_mul_overflow", "ev_operator_method", "ev_raises", "ev_int_order", "ev_no_change", "ev_no_reentry", "ev_ordinary", "ev_no_handler", "ev_raises_result", "vi_list_set", "vi_list_push", "vi_list_eq", "vi_object_shared", "vi_get_absent", "vi_nothing_there", "vi_path_absolute", "vi_str_contains", "vi_object_eq", "vi_sb", "vi_vec", "vi_bool_array", "vi_closure_captures", "vi_fibers", "vi_threads", "vi_syntax", "vi_syntax_included", "rt_fiber_finished", "rt_fiber_no_fiber", "rt_thread_taken", "bm_named_kept", "vi_interval", "rt_interval_backwards", "rt_interval_div", "vi_let_giving_calls", "vi_logic_constants", "vi_logic_builtins", "vi_logic_decl", "rt_logic_compare_unbound", "rt_logic_not_unbound", "vi_vfs_exists", "vi_utf8_malformed", "vi_dir_files", "vi_append_file", "vi_file_sync", "vi_nan_order", "vi_operator_dispatch", "vi_operator_right", "vi_clock_ms", "vi_glob_match", "vi_host_caps", "vi_not_precedence", "vi_call_any", "vi_plan_steps", "vi_solve_up_to", "rt_hosts", "vi_str_hash", "vi_bytes", "vi_bytes_index", "vi_bytes_hash", "vi_class_scale", "vi_fiber_scale", "vi_field_scale", "vi_store_forms", "vi_cpu_cycles", "vi_float_ops", "vi_console_dir"]
   let all = true
   let i = 0
   while i < list_len(names) do
@@ -1976,7 +2045,9 @@ make a function called register_values_and_memory_steps takes ctx returns done
   vm_noops(ctx, ["a program that listens on a port, takes a connection, closes its end first and ends", "another program listens on that port straight after, and a third tries a port its own listener holds"])
   step(ctx, "the second gets the port, and the third is refused", "st_pg_listen_after_close")
   vm_noops(ctx, ["a program that asks dns_resolve for a name, one that first declares tcp_allow_remote(), and a DNS server on this machine", "each resolves names and connects"])
+  vm_noops(ctx, ["a program that calls tcp_listen_incoming without declaring tcp_allow_incoming(), and one that declares it, with an address of this machine other than 127.0.0.1", "the second connects to that address, to its tcp_listen_incoming listener and to a tcp_listen one, then declares tcp_disallow_incoming() and connects again"])
   step(ctx, "the first is stopped, the second resolves names and connects to one, and dns_query reads the server's records, its NXDOMAIN and its CNAME, and gives no addresses where nothing answers", "st_pg_tcp_remote")
+  step(ctx, "the first is stopped; the incoming listener takes the connection and the other cannot be reached; after tcp_disallow_incoming() the incoming listener closes the connection from that address, takes one from 127.0.0.1, and tcp_try_listen_incoming stops the program", "st_pg_tcp_incoming")
   vm_noops(ctx, ["a connection whose peer writes one byte, waits for an answer, then closes", "tcp_read_status reads it three times"])
   step(ctx, "it gives the byte as data, a wait while the peer waits, and the end once the peer has closed", "st_pg_tcp_read_status")
   vm_noops(ctx, ["a directory holding a cmd.exe that prints planted, and a program run from it that captures cmd /c echo from the system"])
@@ -1987,6 +2058,8 @@ make a function called register_values_and_memory_steps takes ctx returns done
   step(ctx, "it gives the two files by name with their sizes, the later one's written the larger, no subdirectory, and [] for the missing path", "st_pg_dir_files")
   vm_noops(ctx, ["a path whose file and directory are not there, a file of bytes, and 4 threads that each append 200 lines to one file", "each appends"])
   step(ctx, "the file is made and holds what was appended in order, the bytes are whole, the 800 lines are all there whole, and appending to a directory gives false", "st_pg_append_file")
+  vm_noops(ctx, ["a file just written, its directory, and a path that is not there", "file_sync is asked for each"])
+  step(ctx, "it gives true for the file and the directory, false for the missing path, and the file holds what was written", "st_pg_file_sync")
   vm_noops(ctx, ["a program, not a quiet file, that calls runtime_state, mem_load and rt_alloc, and another that names rt_str_alloc as apply's function", "each is built or interpreted"])
   step(ctx, "each is refused before anything runs, naming every such call", "st_pg_runtime_only")
   vm_noops(ctx, ["a program that makes the name rt_str_alloc at run time and applies it", "it runs on either engine"])

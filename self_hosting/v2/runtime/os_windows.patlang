@@ -1271,18 +1271,58 @@ make a function called try_rename_file takes from, to returns ok
   return ok
 end
 
+# Asks the system to put the file's contents, or the directory's entries, on
+# the disk (spec 1.13): whether it did. FlushFileBuffers needs a handle open
+# for writing; FILE_FLAG_BACKUP_SEMANTICS lets a directory be opened, and the
+# file is shared every way, so a program holding it open is not refused.
+make a function called file_sync takes path returns ok
+  require value_class(path) == 8
+  let cpath = rt_cstr(path)
+  # GENERIC_WRITE, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING
+  let h = extern_call("KERNEL32.DLL", "CreateFileA", cpath + 16, 1073741824, 7, 0, 3, 33554432, 0)
+  rt_free(cpath)
+  if h == 0 - 1 then
+    let ok = false
+    ensure value_class(ok) == 1
+    return ok
+  end
+  let ok = word_and(extern_call("KERNEL32.DLL", "FlushFileBuffers", h), 4294967295) != 0
+  extern_call("KERNEL32.DLL", "CloseHandle", h)
+  ensure value_class(ok) == 1
+  return ok
+end
+
 # ---- from net.patlang ----
 
 # A connection the listener had waiting, as an id, or -1 when none was. A
 # listener is non-blocking for its whole life, so threads waiting on it at
 # once never change its mode under each other: each waits with WSAPoll, and
 # one that finds the connection taken by another (WSAEWOULDBLOCK) waits again.
-# An accepted socket inherits the listener's mode, so it is made blocking.
+# An accepted socket inherits the listener's mode, so it is made blocking. A
+# peer from another machine is closed, as if none had been waiting, unless the
+# program allows incoming connections (rt_peer_refused).
 make a function called rt_accept_waiting takes sock, port, what returns id
   require (value_class(sock) == 2) and (value_class(port) == 2) and (value_class(what) == 8)
-  let got = extern_call("WS2_32.DLL", "accept", sock, 0, 0)
+  let peer = rt_sockaddr(0, 0, 0, 0, 0)
+  let size = rt_alloc(8)
+  mem_store(size, 16, 16)
+  let got = extern_call("WS2_32.DLL", "accept", sock, peer + 16, size + 16)
+  # read before anything else can set the thread's last error
+  let reason = 0
   if got == 0 - 1 then
-    if rt_i32(extern_call("WS2_32.DLL", "WSAGetLastError")) != 10035 then
+    let reason = rt_i32(extern_call("WS2_32.DLL", "WSAGetLastError"))
+  end
+  rt_free(size)
+  let refused = (got != 0 - 1) and rt_peer_refused(peer)
+  rt_free(peer)
+  if refused then
+    extern_call("WS2_32.DLL", "closesocket", got)
+    let id = 0 - 1
+    ensure id >= 0 - 1
+    return id
+  end
+  if got == 0 - 1 then
+    if reason != 10035 then
       # closed by tcp_unlisten since the caller looked it up
       if rt_listener_find(port) != sock then
         let id = 0 - 2
@@ -1303,11 +1343,15 @@ make a function called rt_accept_waiting takes sock, port, what returns id
   return id
 end
 
-# Binds and listens on 127.0.0.1: the port it got, or -1 when the address is in
-# use, -2 on any other failure.
-make a function called rt_bind_listen takes sock, port returns actual
-  require (value_class(sock) == 2) and (value_class(port) == 2)
+# Binds and listens on 127.0.0.1, or on every address when anywhere: the port
+# it got, or -1 when the address is in use, -2 on any other failure.
+make a function called rt_bind_listen takes sock, port, anywhere returns actual
+  require (value_class(sock) == 2) and (value_class(port) == 2) and (value_class(anywhere) == 1)
   let addr = rt_sockaddr(127, 0, 0, 1, port)
+  if anywhere then
+    rt_free(addr)
+    let addr = rt_sockaddr(0, 0, 0, 0, port)
+  end
   let bound = rt_i32(extern_call("WS2_32.DLL", "bind", sock, addr + 16, 16))
   if bound != 0 then
     let reason = rt_i32(extern_call("WS2_32.DLL", "WSAGetLastError"))
@@ -1613,12 +1657,14 @@ make a function called tcp_try_connect takes host, port returns id
   return id
 end
 
-make a function called tcp_try_listen takes port returns actual
-  require (value_class(port) == 2)
+# A listener on 127.0.0.1, or on every address when anywhere (net.patlang's
+# tcp_try_listen and tcp_try_listen_incoming): its port, or -1 when in use.
+make a function called rt_listen_on takes port, anywhere, what returns actual
+  require (value_class(port) == 2) and (value_class(anywhere) == 1) and (value_class(what) == 8)
   let sock = rt_socket()
-  let actual = rt_bind_listen(sock, port)
+  let actual = rt_bind_listen(sock, port, anywhere)
   if actual == 0 - 2 then
-    let actual = rt_net_fail("tcp_try_listen: bind " + port + ": failed")
+    let actual = rt_net_fail(what + ": bind " + port + ": failed")
     ensure (actual >= 0 - 1) and (actual < 65536)
     return actual
   end

@@ -215,6 +215,9 @@ function start(init) {
       return 0;
     },
     CloseHandle(h) { opened.delete(num(h)); return 1; },
+    // file_sync: a bundle's files are never written, and CreateFileA has
+    // already refused the handle file_sync would ask for
+    FlushFileBuffers() { lastError = 5; return 0; },
     Sleep(ms) { Atomics.wait(C, L.SLEEP, 0, num(ms)); return 0; },
     ConvertThreadToFiber() { return FIBER_H + me; },
     ConvertFiberToThread() { return 1; },
@@ -435,6 +438,12 @@ function start(init) {
         f.pos = at;
         if (num(newPos) !== 0) dv().setBigInt64(num(newPos), BigInt(at), true);
         return 1;
+      },
+      // file_sync, on the disk's files (--real-files)
+      FlushFileBuffers(h) {
+        const f = opened.get(num(h));
+        if (!f || f.fd === undefined) { lastError = 6; return 0; }
+        try { fs.fsyncSync(f.fd); return 1; } catch (e) { failWith(e); return 0; }
       },
       CloseHandle(h) {
         const f = opened.get(num(h));

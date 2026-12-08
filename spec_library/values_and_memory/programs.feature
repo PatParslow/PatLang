@@ -81,6 +81,11 @@ Feature: what functions, commands and includes give (spec 1.13)
     When each resolves names and connects
     Then the first is stopped, the second resolves names and connects to one, and dns_query reads the server's records, its NXDOMAIN and its CNAME, and gives no addresses where nothing answers
 
+  Scenario: a listener takes connections from other machines only when made with tcp_listen_incoming after tcp_allow_incoming()
+    Given a program that calls tcp_listen_incoming without declaring tcp_allow_incoming(), and one that declares it, with an address of this machine other than 127.0.0.1
+    When the second connects to that address, to its tcp_listen_incoming listener and to a tcp_listen one, then declares tcp_disallow_incoming() and connects again
+    Then the first is stopped; the incoming listener takes the connection and the other cannot be reached; after tcp_disallow_incoming() the incoming listener closes the connection from that address, takes one from 127.0.0.1, and tcp_try_listen_incoming stops the program
+
   Scenario: trust_roots gives the system's root certificates
     Given a program that asks trust_roots for the system's roots
     When it runs
@@ -110,6 +115,11 @@ Feature: what functions, commands and includes give (spec 1.13)
     Given a path whose file and directory are not there, a file of bytes, and 4 threads that each append 200 lines to one file
     When each appends
     Then the file is made and holds what was appended in order, the bytes are whole, the 800 lines are all there whole, and appending to a directory gives false
+
+  Scenario: file_sync puts a file's contents, or a directory's entries, on the disk
+    Given a file just written, its directory, and a path that is not there
+    When file_sync is asked for each
+    Then it gives true for the file and the directory, false for the missing path, and the file holds what was written
 
   Scenario: the runtime's primitives and rt_ functions are the runtime's alone
     Given a program, not a quiet file, that calls runtime_state, mem_load and rt_alloc, and another that names rt_str_alloc as apply's function
