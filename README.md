@@ -148,10 +148,15 @@ three hours on a 20-core machine (`docs/plans/gates.md`).
 
 - **No sandbox.** A program can run processes, read and write any file the user
   can, and open TCP connections. Run only programs you trust.
-- **Native builds are Windows x64 only.** Other systems can run the WebAssembly
-  builds.
-- **No random source yet**, so programs needing keys or seeds derive them from
-  fixed text.
+- **Native builds are x64 only**, for Windows and (with `--linux`) Linux. Other
+  systems can run the WebAssembly builds.
+- **No connections from other machines.** A listener binds 127.0.0.1 only. A
+  program can connect out to another machine once it calls `tcp_allow_remote()`
+  (spec 1.8).
+- **No flush to the disk.** A file written survives the program's crash, but
+  not a power cut (spec 1.13).
+
+`random_bytes(n)` gives bytes from the system's random source, fit for keys.
 
 ## Layout
 

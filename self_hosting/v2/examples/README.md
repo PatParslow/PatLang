@@ -8,8 +8,8 @@ Ed25519, which the `sha512` and `curve25519` packages (`packages/`) write in Pat
 ./<name>.exe
 ```
 
-v2 has no random source yet, so keys and seeds come from a hash of a fixed phrase, and every run
-prints the same output. The programs print secret keys so that the arithmetic can be followed. A
+Keys and seeds here come from a hash of a fixed phrase, so every run prints the same output. A
+real program takes them from `random_bytes(n)`, the system's random source. The programs print secret keys so that the arithmetic can be followed. A
 real program would not.
 
 | program | shows | build and run, measured three at a time |

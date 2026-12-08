@@ -122,7 +122,7 @@ before replacing the file. A crash therefore leaves at worst a record whose
 file was not yet replaced, which the next operation finishes, or a record cut
 short at the end of the log, which is left out. Nothing is flushed to the disk
 by the program, so the history survives the program's crash but not a power
-cut (spec 1.11).
+cut (spec 1.13).
 
 `fh_to_facts` puts a history in a logic store, saying which versions touched
 which part of the file as it is now.
