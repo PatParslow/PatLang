@@ -66,6 +66,12 @@ Already there to reuse:
 - Cost: a handshake is mostly the public-key checks on modints whose modulus
   is not a power of two (#285); sealing costs about 146,000 cycles a byte with
   ChaCha20-Poly1305 and 172,000 with AES-128-GCM, compiled.
+- 2026-12-08 (#291): ChaCha20, Poly1305, the AEAD and AES-128-GCM moved to a
+  package of their own, `packages/aead` (`aes.patlang` became `aes_gcm.patlang`,
+  `aead.patlang` `chacha20_poly1305.patlang`, and `tls.feature` and
+  `aes.feature` its `chacha20_poly1305.feature` and `aes_gcm.feature`), so a
+  program can find and use authenticated encryption without the client; tls
+  0.2.5 depends on it.
 - Stage 5, the crawler, is done (2026-11-29). `self_hosting/examples/webcrawler.patlang`
   is a v2 program on `lib/crawl.patlang` (links outside comments and scripts,
   resolved, without fragments or dot segments; titles; text), `http_client` and

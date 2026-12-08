@@ -1,0 +1,307 @@
+# Runs packages/aead/spec/*.feature, from the repository root:
+#
+#   ./self_hosting/build/v2_interp.exe packages/aead/spec/run_spec.patlang [FEATURE[@N]] [--list]
+#
+# The known answers are RFC 8439's, FIPS-197's and the GCM specification's;
+# Python's cryptography (spec/oracle.py, run as `py -3 -I`) is the reference
+# for random inputs. The exit code is 0 when every check passes, 1 otherwise.
+include "../../../self_hosting/lib/includes.patlang"
+include "../../../self_hosting/lib/gherkin.patlang"
+include "../aead.patlang"
+
+# Bytes as hex, and hex as bytes: the known answers' form.
+make a function called ae_hex_digit takes c returns v
+  require ((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102)) or ((c >= 65) and (c <= 70))
+  if c >= 97 then
+    return c - 87
+  end
+  if c >= 65 then
+    return c - 55
+  end
+  return c - 48
+end
+
+make a function called ae_hex_bytes takes text returns bytes
+  require (type_of(text) == "string") and (str_len(text) % 2 == 0)
+  let bytes = []
+  let i = 0
+  while i < str_len(text) do
+    let bytes = list_push(bytes, ae_hex_digit(char_code(text, i)) * 16 + ae_hex_digit(char_code(text, i + 1)))
+    let i = i + 2
+  end
+  ensure list_len(bytes) * 2 == str_len(text)
+  return bytes
+end
+
+# Lowercase hex of ints or modints modulo 256.
+make a function called ae_hex takes bytes returns text
+  require type_of(bytes) == "list"
+  let digits = "0123456789abcdef"
+  let b = sb_new()
+  let i = 0
+  while i < list_len(bytes) do
+    let v = bytes[i]
+    if type_of(v) == "modint" then
+      let v = mod_value(v)
+    end
+    sb_push(b, digits[v shr 4])
+    sb_push(b, digits[v band 15])
+    let i = i + 1
+  end
+  let text = sb_str(b)
+  ensure str_len(text) == 2 * list_len(bytes)
+  return text
+end
+
+make a function called ae_text_bytes takes s returns bytes
+  require type_of(s) == "string"
+  let bytes = []
+  let i = 0
+  while i < str_len(s) do
+    let bytes = list_push(bytes, char_code(s, i))
+    let i = i + 1
+  end
+  ensure list_len(bytes) == str_len(s)
+  return bytes
+end
+
+# The oracle's form of bytes: hex, or "-" for none.
+make a function called ae_hx takes bytes returns text
+  if list_len(bytes) == 0 then
+    return "-"
+  end
+  return ae_hex(bytes)
+end
+
+# One line from the oracle, trimmed.
+make a function called ae_py takes a returns out
+  require list_len(a) >= 3
+  let o = "packages/aead/spec/oracle.py"
+  let n = list_len(a)
+  let raw = ""
+  if n == 3 then
+    let raw = exec_capture("py", "-3", "-I", o, a[0], a[1], a[2])
+  elif n == 4 then
+    let raw = exec_capture("py", "-3", "-I", o, a[0], a[1], a[2], a[3])
+  elif n == 5 then
+    let raw = exec_capture("py", "-3", "-I", o, a[0], a[1], a[2], a[3], a[4])
+  else
+    let raw = exec_capture("py", "-3", "-I", o, a[0], a[1], a[2], a[3], a[4], a[5])
+  end
+  let out = str_trim(raw)
+  ensure value_class(out) == 8
+  return out
+end
+
+make a function called st_ae_key takes ctx returns ok
+  ctx_set(ctx, "key", ae_hex_bytes(step_arg(ctx, "hex")))
+  return true
+end
+
+make a function called st_ae_nonce takes ctx returns ok
+  ctx_set(ctx, "nonce", ae_hex_bytes(step_arg(ctx, "hex")))
+  return true
+end
+
+make a function called st_ae_aad takes ctx returns ok
+  ctx_set(ctx, "aad", ae_hex_bytes(step_arg(ctx, "hex")))
+  return true
+end
+
+make a function called st_ae_text takes ctx returns ok
+  ctx_set(ctx, "text", ae_text_bytes(step_arg(ctx, "text")))
+  return true
+end
+
+make a function called st_ae_chacha takes ctx returns ok
+  let got = ae_hex(chacha20_xor(ctx_get(ctx, "key"), 1, ctx_get(ctx, "nonce"), ctx_get(ctx, "text")))
+  return expect(ctx, "ChaCha20", got, step_arg(ctx, "hex"))
+end
+
+make a function called st_ae_poly takes ctx returns ok
+  return expect(ctx, "Poly1305", ae_hex(poly1305_mac(ctx_get(ctx, "key"), ctx_get(ctx, "text"))), step_arg(ctx, "hex"))
+end
+
+make a function called st_ae_seal takes ctx returns ok
+  let sealed = chacha20_poly1305_seal(ctx_get(ctx, "key"), ctx_get(ctx, "nonce"), ctx_get(ctx, "aad"), ctx_get(ctx, "text"))
+  ctx_set(ctx, "sealed", sealed)
+  return expect(ctx, "the sealed text", ae_hex(sealed), step_arg(ctx, "hex"))
+end
+
+make a function called st_ae_open takes ctx returns ok
+  let r = chacha20_poly1305_open(ctx_get(ctx, "key"), ctx_get(ctx, "nonce"), ctx_get(ctx, "aad"), ctx_get(ctx, "sealed"))
+  let text = "refused"
+  if type_of(r) == "list" then
+    let text = ae_hex(r)
+  end
+  return expect(ctx, "opening the sealed text", text, ae_hex(ctx_get(ctx, "text")))
+end
+
+# Each byte of the sealed text changed in turn, ciphertext and tag alike, and
+# the additional data changed too: each is refused.
+make a function called st_ae_tamper takes ctx returns ok
+  let key = ctx_get(ctx, "key")
+  let nonce = ctx_get(ctx, "nonce")
+  let aad = ctx_get(ctx, "aad")
+  let sealed = ctx_get(ctx, "sealed")
+  let refused = 0
+  let i = 0
+  while i < list_len(sealed) do
+    let bad = list_set(sealed, i, sealed[i] bxor 1)
+    if chacha20_poly1305_open(key, nonce, aad, bad) == false then
+      let refused = refused + 1
+    end
+    let i = i + 1
+  end
+  let bad_aad = chacha20_poly1305_open(key, nonce, list_push(aad, 0), sealed)
+  let a = expect(ctx, "each of the " + list_len(sealed) + " bytes changed is refused", refused, list_len(sealed))
+  let b = expect(ctx, "other additional data is refused", bad_aad, false)
+  let c = expect(ctx, "the right tag checks", chacha20_poly1305_check(key, nonce, aad, sealed), true)
+  let d = expect(ctx, "a text shorter than a tag is refused", chacha20_poly1305_open(key, nonce, aad, [1, 2, 3]), false)
+  return a and b and c and d
+end
+
+make a function called st_ae_random_setup takes ctx returns ok
+  ctx_set(ctx, "key", random_bytes(32))
+  ctx_set(ctx, "nonce", random_bytes(12))
+  ctx_set(ctx, "aad", random_bytes(13))
+  return true
+end
+
+make a function called st_ae_random takes ctx returns ok
+  let key = ctx_get(ctx, "key")
+  let nonce = ctx_get(ctx, "nonce")
+  let aad = ctx_get(ctx, "aad")
+  let all = true
+  let lengths = [0, 1, 15, 16, 17, 63, 64, 65, 200]
+  let i = 0
+  while i < list_len(lengths) do
+    let n = lengths[i]
+    let text = random_bytes(n)
+    let kh = ae_hex(key)
+    let nh = ae_hex(nonce)
+    let th = ae_hex(text)
+    let ah = ae_hex(aad)
+    let sealed = chacha20_poly1305_seal(key, nonce, aad, text)
+    let opened = chacha20_poly1305_open(key, nonce, aad, sealed)
+    let back = "refused"
+    if type_of(opened) == "list" then
+      let back = ae_hex(opened)
+    end
+    let got = [ae_hex(chacha20_xor(key, 7, nonce, text)), ae_hex(poly1305_mac(key, text)), ae_hex(sealed), back]
+    let want = [ae_py(["chacha20", kh, "7", nh, th]), ae_py(["poly1305", kh, th]), ae_py(["seal", kh, nh, ah, th]), th]
+    if not expect(ctx, "length " + n, got, want) then
+      let all = false
+    end
+    let i = i + 1
+  end
+  return all
+end
+
+# ---- aes_gcm.feature: AES-128 and AES-128-GCM ----
+
+make a function called st_ag_block takes ctx returns ok
+  let rks = aes128_key_schedule(ctx_get(ctx, "key"))
+  return expect(ctx, "AES-128", ae_hex(aes128_encrypt(rks, ae_hex_bytes(step_arg(ctx, "block")))), step_arg(ctx, "hex"))
+end
+
+make a function called st_ag_seal_nothing takes ctx returns ok
+  return expect(ctx, "sealing nothing", ae_hex(aes128_gcm_seal(ctx_get(ctx, "key"), ctx_get(ctx, "nonce"), [], [])), step_arg(ctx, "hex"))
+end
+
+make a function called st_ag_seal takes ctx returns ok
+  let text = ae_hex_bytes(step_arg(ctx, "text"))
+  ctx_set(ctx, "text", text)
+  ctx_set(ctx, "aad", [])
+  let sealed = aes128_gcm_seal(ctx_get(ctx, "key"), ctx_get(ctx, "nonce"), [], text)
+  ctx_set(ctx, "sealed", sealed)
+  return expect(ctx, "sealing", ae_hex(sealed), step_arg(ctx, "hex"))
+end
+
+make a function called st_ag_seal_aad takes ctx returns ok
+  let text = ae_hex_bytes(step_arg(ctx, "text"))
+  let aad = ae_hex_bytes(step_arg(ctx, "aad"))
+  ctx_set(ctx, "text", text)
+  ctx_set(ctx, "aad", aad)
+  let sealed = aes128_gcm_seal(ctx_get(ctx, "key"), ctx_get(ctx, "nonce"), aad, text)
+  ctx_set(ctx, "sealed", sealed)
+  return expect(ctx, "sealing with additional data", ae_hex(sealed), step_arg(ctx, "hex"))
+end
+
+make a function called st_ag_open takes ctx returns ok
+  let key = ctx_get(ctx, "key")
+  let nonce = ctx_get(ctx, "nonce")
+  let aad = ctx_get(ctx, "aad")
+  let sealed = ctx_get(ctx, "sealed")
+  let opened = aes128_gcm_open(key, nonce, aad, sealed)
+  let back = "refused"
+  if type_of(opened) == "list" then
+    let back = ae_hex(opened)
+  end
+  let a = expect(ctx, "opening gives the text", back, ae_hex(ctx_get(ctx, "text")))
+  # one byte changed at a time: the first, one in the middle, and the tag's last
+  let all = a
+  let spots = [0, list_len(sealed) / 2, list_len(sealed) - 1]
+  let i = 0
+  while i < 3 do
+    let at = floor(spots[i])
+    # a modint byte wraps by itself
+    let bad = list_set(sealed, at, sealed[at] + 1)
+    if not expect(ctx, "byte " + at + " changed is refused", aes128_gcm_open(key, nonce, aad, bad), false) then
+      let all = false
+    end
+    let i = i + 1
+  end
+  return all
+end
+
+make a function called st_ag_random takes ctx returns ok
+  let all = true
+  let lengths = [0, 1, 15, 16, 17, 31, 32, 33, 100]
+  let i = 0
+  while i < list_len(lengths) do
+    let key = random_bytes(16)
+    let nonce = random_bytes(12)
+    let aad = random_bytes(i * 3)
+    let text = random_bytes(lengths[i])
+    let sealed = aes128_gcm_seal(key, nonce, aad, text)
+    let opened = aes128_gcm_open(key, nonce, aad, sealed)
+    let back = "refused"
+    if type_of(opened) == "list" then
+      let back = ae_hex(opened)
+    end
+    let got = [ae_hex(sealed), back]
+    let want = [ae_py(["aesgcm", ae_hex(key), ae_hex(nonce), ae_hx(aad), ae_hx(text)]), ae_hex(text)]
+    if not expect(ctx, "length " + lengths[i], got, want) then
+      let all = false
+    end
+    let i = i + 1
+  end
+  return all
+end
+
+make a function called register_aead_steps takes ctx returns ok
+  step(ctx, "AES-128 of the block \"{block}\" is \"{hex}\"", "st_ag_block")
+  step(ctx, "sealing nothing with no additional data under AES-128-GCM gives \"{hex}\"", "st_ag_seal_nothing")
+  step(ctx, "sealing the text \"{text}\" with no additional data under AES-128-GCM gives \"{hex}\"", "st_ag_seal")
+  step(ctx, "sealing the text \"{text}\" with the additional data \"{aad}\" under AES-128-GCM gives \"{hex}\"", "st_ag_seal_aad")
+  step(ctx, "opening that under AES-128-GCM gives the text back, and with any one byte changed is refused", "st_ag_open")
+  step(ctx, "for random keys, nonces and additional data, and texts of lengths 0, 1, 15, 16, 17, 31, 32, 33 and 100, AES-128-GCM sealing agrees with cryptography and opening gives each text back", "st_ag_random")
+  step(ctx, "the key \"{hex}\"", "st_ae_key")
+  step(ctx, "the nonce \"{hex}\"", "st_ae_nonce")
+  step(ctx, "the additional data \"{hex}\"", "st_ae_aad")
+  step(ctx, "the text \"{text}\"", "st_ae_text")
+  step(ctx, "ChaCha20 from block 1 gives \"{hex}\"", "st_ae_chacha")
+  step(ctx, "its Poly1305 tag is \"{hex}\"", "st_ae_poly")
+  step(ctx, "sealing it gives \"{hex}\"", "st_ae_seal")
+  step(ctx, "opening that gives the text back", "st_ae_open")
+  step(ctx, "opening it with any one byte changed is refused", "st_ae_tamper")
+  step(ctx, "a random key, nonce and additional data", "st_ae_random_setup")
+  step(ctx, "for random texts of lengths 0, 1, 15, 16, 17, 63, 64, 65 and 200, ChaCha20, Poly1305 and sealing agree with Python's cryptography, and opening gives each text back", "st_ae_random")
+  return true
+end
+
+let ctx = ctx_new()
+register_aead_steps(ctx)
+# --list names the feature files (the gates run each); a failure exits 1
+run_suite(ctx, ["packages/aead/spec/chacha20_poly1305.feature", "packages/aead/spec/aes_gcm.feature"], argv())

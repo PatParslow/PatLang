@@ -1,9 +1,5 @@
 """The reference for packages/tls/spec/*.feature: Python's hashlib and cryptography.
 
-    py -3 -I oracle.py seal KEY NONCE AAD PLAINTEXT   (all hex) -> sealed hex
-    py -3 -I oracle.py poly1305 KEY MSG                (hex)     -> tag hex
-    py -3 -I oracle.py chacha20 KEY COUNTER NONCE DATA            -> hex
-    py -3 -I oracle.py aesgcm KEY NONCE AAD PLAINTEXT (all hex) -> sealed hex
     py -3 -I oracle.py rsasign pkcs1|pss HASH BITS MSG  -> n e signature (hex), a fresh key
     py -3 -I oracle.py ecsign p256|p384 MSG            -> x y r s (hex), a fresh key
     py -3 -I oracle.py ecpub p256|p384 D               -> x y (hex) of the private key D
@@ -24,10 +20,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
-from cryptography.hazmat.primitives.poly1305 import Poly1305
 
 
 def h(x):
@@ -40,14 +33,7 @@ def alg(name):
 
 def main(argv):
     op = argv[1]
-    if op == "seal":
-        print(ChaCha20Poly1305(h(argv[2])).encrypt(h(argv[3]), h(argv[5]), h(argv[4])).hex())
-    elif op == "poly1305":
-        print(Poly1305.generate_tag(h(argv[2]), h(argv[3])).hex())
-    elif op == "chacha20":
-        nonce = int(argv[3]).to_bytes(4, "little") + h(argv[4])
-        print(Cipher(algorithms.ChaCha20(h(argv[2]), nonce), None).encryptor().update(h(argv[5])).hex())
-    elif op == "rsasign":
+    if op == "rsasign":
         # a fresh key; prints n, e and the signature (hex), for pkcs1 or pss
         key = rsa.generate_private_key(public_exponent=65537, key_size=int(argv[4]))
         if argv[2] == "pss":
@@ -88,8 +74,6 @@ def main(argv):
         print("|".join([cn(cert.subject), cn(cert.issuer), str(cert.serial_number),
                         str(calendar.timegm(cert.not_valid_before.utctimetuple())), str(calendar.timegm(cert.not_valid_after.utctimetuple())),
                         ",".join(sans), str(ca).lower()]))
-    elif op == "aesgcm":
-        print(AESGCM(h(argv[2])).encrypt(h(argv[3]), h(argv[5]), h(argv[4]) or None).hex())
     elif op == "hash":
         print(hashlib.new(argv[2], h(argv[3])).hexdigest())
     elif op == "hkdf":

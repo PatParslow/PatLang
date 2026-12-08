@@ -1144,7 +1144,7 @@ where the time taken can depend on a modint's residue (1.14):
   an operator: such a value on the right of a secret may be an object, sent the secret as
   its `on the right` method's argument (1.4). A big integer literal is known as little. A
   program settles an element's class by reading it through `mod_make(x, shape)`, whose
-  `require` admits only integers and modints, as the `sha512`, `curve25519` and `tls`
+  `require` admits only integers and modints, as the `sha512`, `curve25519`, `aead` and `tls`
   packages (`packages/`) do.
 - **What is reported.** A branch (`if`, `while`, `and`, `or`, `match`) deciding on a secret,
   except one whose one side stops the program; an address computed from a secret, as a list,

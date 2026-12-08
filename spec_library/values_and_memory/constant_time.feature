@@ -27,12 +27,12 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     Then it lists the reveal as declared by tag_matches, reports nothing, and exits 0
 
   Scenario: ChaCha20-Poly1305 seals and opens with no value-dependent step but its declared verdict
-    Given AEAD_CHACHA20_POLY1305 from the tls package sealing and opening a text under a secret key
+    Given AEAD_CHACHA20_POLY1305 from the aead package sealing and opening a text under a secret key
     When the constant-time check reads it
     Then it lists the tag check's verdict as declared by chacha20_poly1305_check, reports nothing, and exits 0
 
   Scenario: AES-128-GCM seals and opens with no value-dependent step but its declared verdict
-    Given AES-128-GCM from the tls package, its S-box computed, sealing and opening a text under a secret key
+    Given AES-128-GCM from the aead package, its S-box computed, sealing and opening a text under a secret key
     When the constant-time check reads it
     Then it lists the tag check's verdict as declared by aes128_gcm_check, reports nothing, and exits 0
 

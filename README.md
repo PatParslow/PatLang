@@ -123,8 +123,9 @@ node self_hosting/v2/wasm/run_node.mjs hello.wasm
   object holding a program's state, in which another program's text can run.
 - **Contracts, files, processes, TCP, signals and a message queue**: enough for
   programs that run as several processes and report their progress.
-- **Packages** (`packages/`): deflate, zip, SHA-256, package resolution and
-  trust, each with its own features.
+- **Packages** (`packages/`): deflate, zip, SHA-256 and SHA-512, X25519 and
+  Ed25519, authenticated encryption (ChaCha20-Poly1305 and AES-GCM), a TLS 1.3
+  client, package resolution and trust, each with its own features.
 - **A portfolio** (`portfolio/`): example programs run in the browser, with a
   playground, a REPL, and an IDE with a debugger.
 

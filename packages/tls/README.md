@@ -5,8 +5,9 @@ A TLS 1.3 client (RFC 8446) and the cryptography it needs, written on modints
 from the key share to the traffic keys. Its paths through the secrets pass
 that check. The package installer fetches packages over HTTPS with it.
 
-It depends on the sha512 package (SHA-384) and the curve25519 package (x25519
-key shares).
+It depends on the aead package (ChaCha20-Poly1305 and AES-128-GCM, for its
+records), the sha512 package (SHA-384) and the curve25519 package (x25519 key
+shares).
 
 ```patlang
 include "../packages/tls/tls.patlang"
@@ -55,17 +56,9 @@ Keys and secrets stay modints.
 ## The cryptography
 
 Each file is usable on its own. Keys, data and results are lists of bytes.
+The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
+(`packages/aead/README.md`).
 
-- `chacha20.patlang`, `poly1305.patlang`, `aead.patlang`: ChaCha20, Poly1305
-  and AEAD_CHACHA20_POLY1305 (RFC 8439). `chacha20_poly1305_seal(key, nonce,
-  aad, plaintext)` gives the ciphertext followed by the 16-byte tag, and
-  `chacha20_poly1305_open(key, nonce, aad, sealed)` the plaintext, or `false`
-  when the tag is wrong. The tag is compared byte by byte whatever the bytes
-  are, and only the verdict is revealed.
-- `aes.patlang`: AES-128 (FIPS 197) and AES-128-GCM (NIST SP 800-38D), with
-  `aes128_gcm_seal`, `aes128_gcm_open` and `aes128_gcm_check`. No table is
-  indexed by a secret: the S-box is computed, eight bytes at a time in a
-  64-bit modint.
 - `sha256m.patlang` and `kdf.patlang`: SHA-256 on modint words, and HMAC,
   HKDF (RFC 5869) and TLS 1.3's HKDF-Expand-Label and Derive-Secret over
   SHA-256 or SHA-384: `tls_hash(alg, bytes)`, `tls_hmac`,
@@ -88,9 +81,9 @@ Each file is usable on its own. Keys, data and results are lists of bytes.
 
 ## Tests
 
-`spec/` holds a feature file for each part: `tls.feature` (RFC 8439),
-`aes.feature`, `hash.feature`, `sig.feature`, `x509.feature`, `tls13.feature`
-(RFC 8448's handshake traces, replayed through a scripted io) and
+`spec/` holds a feature file for each part: `hash.feature`, `sig.feature`,
+`x509.feature`, `tls13.feature` (RFC 8448's handshake traces, replayed
+through a scripted io) and
 `server.feature`, where a Linux build of `spec/live_client.patlang` makes the
 handshake with OpenSSL's `s_server` on this machine's loopback, under WSL.
 From the repository root:
@@ -99,6 +92,6 @@ From the repository root:
 self_hosting/build/v2_interp.exe packages/tls/spec/run_spec.patlang
 ```
 
-The constant-time check runs over the AEAD and the key schedule as the
-`ct_aead` and `ct_kdf` fixtures of the values-and-memory suite. The design is
-in `docs/plans/http-tls.md`.
+The constant-time check runs over the key schedule as the `ct_kdf` fixture of
+the values-and-memory suite, and over the AEADs as the aead package's
+`ct_aead` and `ct_aes_gcm`. The design is in `docs/plans/http-tls.md`.

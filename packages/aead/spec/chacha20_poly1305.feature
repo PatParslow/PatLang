@@ -1,4 +1,4 @@
-Feature: tls package: ChaCha20, Poly1305 and AEAD_CHACHA20_POLY1305 (RFC 8439)
+Feature: aead package: ChaCha20, Poly1305 and AEAD_CHACHA20_POLY1305 (RFC 8439)
   The known answers are RFC 8439's sections 2.4.2, 2.5.2 and 2.8.2. Python's
   cryptography (spec/oracle.py) is the reference for random keys, nonces and
   lengths, the block edges among them.

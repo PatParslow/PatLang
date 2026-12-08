@@ -1,4 +1,4 @@
-Feature: tls package: AES-128 and AES-128-GCM on modints, with no table indexed by a secret
+Feature: aead package: AES-128 and AES-128-GCM on modints, with no table indexed by a secret
   TLS_AES_128_GCM_SHA256 is the suite every TLS 1.3 implementation must offer
   (RFC 8446 section 9.1). The S-box is computed, an inverse in GF(2^8) and
   the affine map, on eight bytes packed in a 64-bit modint at a time, so no
