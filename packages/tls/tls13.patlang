@@ -63,7 +63,26 @@ class TlsClient {
   field closed = false
   field cert = 0
   field timings = []
+  # a server's (server13.patlang): its credentials, what it offers, and what
+  # the client asked for
+  field server = false
+  field chain = []
+  field key = []
+  field suites = [4867, 4865]
+  field groups = [29, 23]
+  field alpn = ["http/1.1"]
+  field alpn_chosen = ""
+  field random = []
+  field sni = ""
 }
+
+# The other side, as messages name it.
+make a function called tls_peer takes c returns who
+  if c.server then
+    return "the client"
+  end
+  return "the server"
+end
 
 # Notes when a step of the handshake finished (clock_ms), in c.timings as
 # [step, ms]: where a slow handshake spends its time.
@@ -194,8 +213,15 @@ end
 
 # ---- records ----
 
+# A record in the clear. Its legacy_record_version is 0x0303, except a
+# client's: its ClientHellos may say 0x0301 (RFC 8446 5.1), as the client's
+# have always done.
 make a function called tls_write_plain takes c, kind, payload returns ok
-  return tls_io_write(c.io, [kind, 3, 1] + tls_u16(list_len(payload)) + payload)
+  let minor = 1
+  if c.server then
+    let minor = 3
+  end
+  return tls_io_write(c.io, [kind, 3, minor] + tls_u16(list_len(payload)) + payload)
 end
 
 # The nonce of record seq: the iv XOR the sequence number, big-endian.
@@ -295,12 +321,12 @@ make a function called tls_next_message takes c returns r
     end
     if rec[0] == "eof" then
       if c.io.timed_out then
-        return tls_err("the server sent nothing for " + c.io.timeout_ms + " ms in the handshake")
+        return tls_err(tls_peer(c) + " sent nothing for " + c.io.timeout_ms + " ms in the handshake")
       end
       return tls_err("the connection ended in the handshake")
     end
     if rec[0] == 21 then
-      return tls_err("the server sent an alert: " + rec[1])
+      return tls_err(tls_peer(c) + " sent an alert: " + rec[1])
     end
     if rec[0] != 22 then
       return tls_err("a record of type " + rec[0] + " in the handshake")
@@ -713,21 +739,32 @@ make a function called tls13_recv takes c returns r
         c.closed = true
         return ["eof"]
       end
-      return tls_err("the server sent an alert: " + rec[1])
+      return tls_err(tls_peer(c) + " sent an alert: " + rec[1])
     end
     if rec[0] == 22 then
       let msg = rec[1]
       if (list_len(msg) >= 5) and (msg[0] == 24) then
-        # KeyUpdate: the server's next keys; and ours when it asks
-        c.s_ap = tls_expand_label(c.alg, c.s_ap, "traffic upd", [], tls_hash_len(c.alg))
-        let rk = tls_keys_for(c, c.s_ap)
+        # KeyUpdate: the peer's next keys; and ours when it asks
+        let hl = tls_hash_len(c.alg)
+        if c.server then
+          c.c_ap = tls_expand_label(c.alg, c.c_ap, "traffic upd", [], hl)
+          let rk = tls_keys_for(c, c.c_ap)
+        else
+          c.s_ap = tls_expand_label(c.alg, c.s_ap, "traffic upd", [], hl)
+          let rk = tls_keys_for(c, c.s_ap)
+        end
         c.rkey = rk[0]
         c.riv = rk[1]
         c.rseq = 0
         if msg[4] == 1 then
           tls_write_record(c, 22, [24, 0, 0, 1, 0])
-          c.c_ap = tls_expand_label(c.alg, c.c_ap, "traffic upd", [], tls_hash_len(c.alg))
-          let wk = tls_keys_for(c, c.c_ap)
+          if c.server then
+            c.s_ap = tls_expand_label(c.alg, c.s_ap, "traffic upd", [], hl)
+            let wk = tls_keys_for(c, c.s_ap)
+          else
+            c.c_ap = tls_expand_label(c.alg, c.c_ap, "traffic upd", [], hl)
+            let wk = tls_keys_for(c, c.c_ap)
+          end
           c.wkey = wk[0]
           c.wiv = wk[1]
           c.wseq = 0

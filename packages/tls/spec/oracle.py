@@ -4,6 +4,9 @@
     py -3 -I oracle.py ecsign p256|p384 MSG            -> x y r s (hex), a fresh key
     py -3 -I oracle.py ecpub p256|p384 D               -> x y (hex) of the private key D
     py -3 -I oracle.py p256verify QX QY MSG R S        -> true or false: ECDSA P-256 with SHA-256
+    py -3 -I oracle.py sslclient PORT CAFILE           -> connects to 127.0.0.1:PORT with Python's
+      ssl (TLS 1.3 only, the name localhost, trusting CAFILE), sends "hello from
+      python" and prints the version, the cipher and the reply; or "error: WHY"
     py -3 -I oracle.py keyform IN OUT FORM             -> writes the PEM key IN to OUT as FORM:
       traditional (SEC1 or PKCS#1), encrypted (PKCS#8 under a password),
       or p384 (a new P-384 key, IN unread)
@@ -68,6 +71,28 @@ def main(argv):
             print("true")
         except InvalidSignature:
             print("false")
+    elif op == "sslclient":
+        import socket
+        import ssl
+        ctx = ssl.create_default_context(cafile=argv[3])
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        # Python 3.13 checks strictly by default, which wants an Authority Key
+        # Identifier in each certificate; make_certs.py's test PKI has none
+        # (a public authority's certificates do), so that one flag is cleared
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        try:
+            with socket.create_connection(("127.0.0.1", int(argv[2])), timeout=120) as raw:
+                with ctx.wrap_socket(raw, server_hostname="localhost") as s:
+                    s.sendall(b"hello from python")
+                    reply = b""
+                    while True:
+                        part = s.recv(4096)
+                        if not part:
+                            break
+                        reply += part
+                    print(s.version(), s.cipher()[0], reply.decode("ascii"))
+        except (ssl.SSLError, OSError) as e:
+            print("error:", e)
     elif op == "keyform":
         from cryptography.hazmat.primitives import serialization
         if argv[4] == "p384":

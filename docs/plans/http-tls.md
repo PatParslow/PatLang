@@ -72,6 +72,24 @@ Already there to reuse:
   `aes.feature` its `chacha20_poly1305.feature` and `aes_gcm.feature`), so a
   program can find and use authenticated encryption without the client; tls
   0.2.5 depends on it.
+- 2026-12-09 (#293): a server. `sign.patlang` signs with ECDSA P-256 and
+  SHA-256, its nonce RFC 6979's (the RFC's P-256 vectors, byte for byte),
+  k times the generator on the ECDHE ladder, passing `--constant-time`
+  (`ct_ecdsa_sign`); a signature costs about a second compiled, nearly all
+  the ladder. `keys.patlang` reads a chain and a PKCS#8, SEC1 or PKCS#1 key
+  from PEM and refuses a key that does not match the leaf.
+  `server13.patlang` is the handshake: suite, group and scheme chosen in the
+  server's order, a HelloRetryRequest when the client sent no usable share,
+  middlebox compatibility's change_cipher_spec when the client sent a
+  session id; the record layer and application data are the client's, the
+  keys swapped by `c.server`. It completes handshakes with this client (both
+  suites, and P-256 after a HelloRetryRequest) and with Python's `ssl`
+  (OpenSSL), in about 2 s compiled. Writing it showed the client's records in
+  the clear all said version 0x0301, which RFC 8446 5.1 allows only for a
+  ClientHello; the server's say 0x0303, and OpenSSL refused the server's
+  until they did. Still to come: RSA-PSS signing (RSA keys are refused at
+  the handshake), a browser checked by hand, and k times the generator from
+  a fixed table to cut the signature's cost.
 - Stage 5, the crawler, is done (2026-11-29). `self_hosting/examples/webcrawler.patlang`
   is a v2 program on `lib/crawl.patlang` (links outside comments and scripts,
   resolved, without fragments or dot segments; titles; text), `http_client` and

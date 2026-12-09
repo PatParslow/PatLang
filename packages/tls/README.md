@@ -1,9 +1,10 @@
 # tls
 
-A TLS 1.3 client (RFC 8446) and the cryptography it needs, written on modints
-(spec 1.14) so that the constant-time check (spec 2.7) follows every secret,
-from the key share to the traffic keys. Its paths through the secrets pass
-that check. The package installer fetches packages over HTTPS with it.
+A TLS 1.3 client and server (RFC 8446) and the cryptography they need,
+written on modints (spec 1.14) so that the constant-time check (spec 2.7)
+follows every secret, from the key share to the traffic keys and the
+server's signature. Their paths through the secrets pass that check. The
+package installer fetches packages over HTTPS with the client.
 
 It depends on the aead package (ChaCha20-Poly1305 and AES-128-GCM, for its
 records), the sha512 package (SHA-384) and the curve25519 package (x25519 key
@@ -53,6 +54,48 @@ roots are given. Decrypted data is revealed (`mod_reveal`) once its record's
 tag is right, and the constant-time check lists each such reveal as declared.
 Keys and secrets stay modints.
 
+## The server (`server13.patlang`)
+
+```patlang
+include "../packages/tls/tls.patlang"
+
+let creds = tls_server_credentials(bytes_to_list(read_file_raw("chain.pem")), bytes_to_list(read_file_raw("key.pem")))
+if creds[0] != "ok" then
+  print(creds[2])           # no certificate, an encrypted key, a key that does not match...
+else
+  tcp_allow_incoming()      # to take connections from other machines (spec 1.8)
+  let port = tcp_listen_incoming(8443)
+  let conn = tcp_accept(port)
+  let s = tls13_server_new(tls_io_tcp(conn), creds[1])
+  let h = tls13_server_handshake(s)
+  if h[0] == "ok" then
+    let got = tls13_recv(s)  # ["data", bytes], ["eof"] or ["err", "tls", why]
+    tls13_send(s, tls_text_bytes("hello"))
+    tls13_close(s)
+  end
+  tcp_close(conn)
+end
+```
+
+- The chain file holds the certificates leaf first, as a certificate
+  authority issues them; the key is PKCS#8, SEC1 or PKCS#1 PEM, unencrypted
+  (`keys.patlang`).
+- `tls13_server_new(io, creds)` makes a server; before the handshake a
+  program may set its `suites` (`[4867, 4865]`: ChaCha20-Poly1305, then
+  AES-128-GCM), `groups` (`[29, 23]`: x25519, then P-256) and `alpn`
+  (`["http/1.1"]`), each in its order of preference.
+- `tls13_server_handshake(s)` gives `["ok"]` or `["err", "tls", why]`, having
+  sent the client an alert. Afterwards `s.sni` is the name the client asked
+  for and `s.alpn_chosen` the protocol agreed. A key share the client sent
+  for one of the groups is used as it is; otherwise a HelloRetryRequest asks
+  for one.
+- It speaks TLS 1.3 alone and signs with ECDSA P-256 (`sign.patlang`); a key
+  that is RSA is refused at the handshake until RSA-PSS signing is in. There
+  are no session tickets, no resumption, no 0-RTT and no client
+  certificates.
+- A handshake between this client and this server takes about 2 seconds,
+  compiled; the server's own part is mostly its signature.
+
 ## The cryptography
 
 Each file is usable on its own. Keys, data and results are lists of bytes.
@@ -97,10 +140,13 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
 ## Tests
 
 `spec/` holds a feature file for each part: `hash.feature`, `sig.feature`,
-`sign.feature` (RFC 6979's vectors), `keys.feature`, `x509.feature`, `tls13.feature` (RFC 8448's handshake traces, replayed
-through a scripted io) and
-`server.feature`, where a Linux build of `spec/live_client.patlang` makes the
-handshake with OpenSSL's `s_server` on this machine's loopback, under WSL.
+`sign.feature` (RFC 6979's vectors), `keys.feature`, `x509.feature`,
+`tls13.feature` (RFC 8448's handshake traces, replayed through a scripted
+io), `server.feature`, where a Linux build of `spec/live_client.patlang`
+makes the handshake with OpenSSL's `s_server` on this machine's loopback,
+under WSL, and `serving.feature`, where the server handshakes with this
+client and with Python's `ssl` on loopback, each server in a thread beside
+its client, and refuses scripted ClientHellos.
 From the repository root:
 
 ```

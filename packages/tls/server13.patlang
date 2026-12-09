@@ -1,0 +1,477 @@
+# The TLS 1.3 server (RFC 8446): the handshake, then the client's record
+# layer and application data (tls13.patlang), with the roles' keys swapped.
+#
+#   tls13_server_new(io, creds)   -> a server over io (tls_io_tcp(conn)), with
+#                                    credentials from tls_server_credentials
+#                                    ([chain, key, leaf]); its fields to set
+#                                    before the handshake:
+#     suites   the cipher suites it takes, in its order of preference
+#              ([4867, 4865]: ChaCha20-Poly1305, then AES-128-GCM)
+#     groups   the key share groups, likewise ([29, 23]: x25519, then P-256)
+#     alpn     the application protocols it speaks (["http/1.1"])
+#   tls13_server_handshake(c)     -> ["ok"] or ["err", "tls", why], an alert
+#                                    sent to the client first
+#   then tls13_send, tls13_recv and tls13_close, as a client's.
+#   After the handshake, c.sni is the name the client asked for ("" for
+#   none) and c.alpn_chosen the protocol agreed ("" for none).
+#
+# It takes TLS 1.3 alone. A key share the client sent for one of its groups
+# is taken as it is; otherwise a HelloRetryRequest asks for the first of its
+# groups the client supports. It signs its CertificateVerify with ECDSA P-256
+# and SHA-256 (sign.patlang), and refuses a client that does not take that.
+# No session tickets, no resumption, no 0-RTT, no client certificates.
+
+make a function called tls13_server_new takes io, creds returns c
+  require list_len(creds) == 3
+  let c = new("TlsClient")
+  c.io = io
+  c.server = true
+  c.chain = creds[0]
+  c.key = creds[1]
+  c.now = floor(now_ms() / 1000)
+  return c
+end
+
+# An alert of the given description to the client (in the clear before the
+# keys, else in a record), then the error.
+make a function called tls_sv_fail takes c, desc, why returns r
+  if list_len(c.wkey) == 0 then
+    tls_write_plain(c, 21, [2, desc])
+  else
+    tls_write_record(c, 21, [2, desc])
+  end
+  return tls_err(why)
+end
+
+# The 16-bit numbers of a list in data, its byte length at at (lenbytes 1 or
+# 2) before it.
+make a function called tls_sv_u16s takes data, at, lenbytes returns nums
+  let nums = []
+  if at + lenbytes > list_len(data) then
+    return nums
+  end
+  let len = data[at]
+  if lenbytes == 2 then
+    let len = tls_get16(data, at)
+  end
+  let i = at + lenbytes
+  let stop = i + len
+  if stop > list_len(data) then
+    let stop = list_len(data)
+  end
+  while i + 2 <= stop do
+    let nums = list_push(nums, tls_get16(data, i))
+    let i = i + 2
+  end
+  return nums
+end
+
+# A ClientHello's fields: ["ok", session id, suites, extensions as [type,
+# data] pairs], or why it is malformed.
+make a function called tls_sv_parse_hello takes msg returns r
+  let n = list_len(msg)
+  let at = 4 + 2 + 32
+  if at + 1 > n then
+    return tls_err("a malformed ClientHello")
+  end
+  let sid_len = msg[at]
+  if (sid_len > 32) or (at + 1 + sid_len + 2 > n) then
+    return tls_err("a malformed ClientHello")
+  end
+  let sid = der_slice(msg, at + 1, sid_len)
+  let at = at + 1 + sid_len
+  let suites = tls_sv_u16s(msg, at, 2)
+  let at = at + 2 + tls_get16(msg, at)
+  if at + 1 > n then
+    return tls_err("a malformed ClientHello")
+  end
+  let at = at + 1 + msg[at]
+  let exts = []
+  if at + 2 <= n then
+    let stop = at + 2 + tls_get16(msg, at)
+    if stop > n then
+      return tls_err("a malformed ClientHello")
+    end
+    let at = at + 2
+    while at + 4 <= stop do
+      let len = tls_get16(msg, at + 2)
+      if at + 4 + len > stop then
+        return tls_err("a malformed ClientHello")
+      end
+      let exts = list_push(exts, [tls_get16(msg, at), der_slice(msg, at + 4, len)])
+      let at = at + 4 + len
+    end
+  end
+  return ["ok", sid, suites, exts]
+end
+
+# An extension's data: [true, data] when the hello has it, [false, []] else.
+make a function called tls_sv_ext takes exts, kind returns r
+  let i = 0
+  while i < list_len(exts) do
+    if exts[i][0] == kind then
+      return [true, exts[i][1]]
+    end
+    let i = i + 1
+  end
+  return [false, []]
+end
+
+# The key shares of a key_share extension: [group, share] pairs.
+make a function called tls_sv_shares takes data returns shares
+  let shares = []
+  if list_len(data) < 2 then
+    return shares
+  end
+  let stop = 2 + tls_get16(data, 0)
+  if stop > list_len(data) then
+    let stop = list_len(data)
+  end
+  let at = 2
+  while at + 4 <= stop do
+    let len = tls_get16(data, at + 2)
+    if at + 4 + len > stop then
+      return shares
+    end
+    let shares = list_push(shares, [tls_get16(data, at), der_slice(data, at + 4, len)])
+    let at = at + 4 + len
+  end
+  return shares
+end
+
+# The names of an ALPN extension.
+make a function called tls_sv_alpn_names takes data returns names
+  let names = []
+  if list_len(data) < 2 then
+    return names
+  end
+  let at = 2
+  while at < list_len(data) do
+    let len = data[at]
+    if at + 1 + len > list_len(data) then
+      return names
+    end
+    let names = list_push(names, tls_sv_ascii(der_slice(data, at + 1, len)))
+    let at = at + 1 + len
+  end
+  return names
+end
+
+make a function called tls_sv_ascii takes bytes returns s
+  let b = sb_new()
+  let i = 0
+  while i < list_len(bytes) do
+    sb_push(b, chr(bytes[i]))
+    let i = i + 1
+  end
+  return sb_str(b)
+end
+
+# The host name of a server_name extension, "" for none.
+make a function called tls_sv_sni takes data returns name
+  if list_len(data) < 5 then
+    return ""
+  end
+  if data[2] != 0 then
+    return ""
+  end
+  let len = tls_get16(data, 3)
+  if 5 + len > list_len(data) then
+    return ""
+  end
+  return tls_sv_ascii(der_slice(data, 5, len))
+end
+
+# What the server takes from the hello: ["ok", suite, scheme, group, share]
+# with a share it can use, ["retry", suite, scheme, group] when it must ask
+# for one, or why the hello cannot be served.
+make a function called tls_sv_choose takes c, ch returns r
+  let exts = ch[3]
+  let v = tls_sv_ext(exts, 43)
+  if not contains_item(tls_sv_u16s(v[1], 0, 1), 772) then
+    return ["err", 70, "the client does not offer TLS 1.3"]
+  end
+  let suite = 0
+  let i = 0
+  while (i < list_len(c.suites)) and (suite == 0) do
+    if contains_item(ch[2], c.suites[i]) then
+      let suite = c.suites[i]
+    end
+    let i = i + 1
+  end
+  if suite == 0 then
+    return ["err", 40, "no cipher suite in common"]
+  end
+  let schemes = tls_sv_u16s(tls_sv_ext(exts, 13)[1], 0, 2)
+  if c.key[0] != "p256" then
+    return ["err", 40, "the server's key is RSA, which it cannot sign with yet"]
+  end
+  if not contains_item(schemes, 1027) then
+    return ["err", 40, "the client does not take an ECDSA P-256 signature"]
+  end
+  let shares = tls_sv_shares(tls_sv_ext(exts, 51)[1])
+  let i = 0
+  while i < list_len(c.groups) do
+    let k = 0
+    while k < list_len(shares) do
+      if shares[k][0] == c.groups[i] then
+        return ["ok", suite, 1027, c.groups[i], shares[k][1]]
+      end
+      let k = k + 1
+    end
+    let i = i + 1
+  end
+  let supported = tls_sv_u16s(tls_sv_ext(exts, 10)[1], 0, 2)
+  let i = 0
+  while i < list_len(c.groups) do
+    if contains_item(supported, c.groups[i]) then
+      return ["retry", suite, 1027, c.groups[i]]
+    end
+    let i = i + 1
+  end
+  return ["err", 40, "no key share group in common"]
+end
+
+# A ServerHello (or, with the magic random, a HelloRetryRequest) with the
+# extensions given.
+make a function called tls_sv_server_hello takes random, sid, suite, exts returns msg
+  let body = [3, 3] + random + [list_len(sid)] + sid + tls_u16(suite) + [0] + tls_u16(list_len(exts)) + exts
+  let msg = [2] + tls_u24(list_len(body)) + body
+  ensure list_len(msg) == 4 + list_len(body)
+  return msg
+end
+
+# An integer as DER's INTEGER: its bytes with no leading zeros, a zero in
+# front when the first would read as negative.
+make a function called tls_sv_der_int takes x returns der
+  let b = tls_int_bytes(x, 32)
+  let at = 0
+  while (at < 31) and (b[at] == 0) do
+    let at = at + 1
+  end
+  let b = der_slice(b, at, 32 - at)
+  if b[0] >= 128 then
+    let b = [0] + b
+  end
+  let der = [2, list_len(b)] + b
+  ensure list_len(der) >= 3
+  return der
+end
+
+# The server's CertificateVerify over the transcript so far.
+make a function called tls_sv_certificate_verify takes c returns msg
+  let content = []
+  let i = 0
+  while i < 64 do
+    let content = list_push(content, 32)
+    let i = i + 1
+  end
+  let content = content + tls_text_bytes("TLS 1.3, server CertificateVerify") + [0] + tls_reveal_bytes(tls_transcript_hash(c))
+  let rs = tls_ecdsa_sign(c.key[1], content)
+  let ints = tls_sv_der_int(rs[0]) + tls_sv_der_int(rs[1])
+  let sig = [48, list_len(ints)] + ints
+  let body = tls_u16(1027) + tls_u16(list_len(sig)) + sig
+  let msg = [15] + tls_u24(list_len(body)) + body
+  ensure list_len(msg) == 4 + list_len(body)
+  return msg
+end
+
+# The Certificate message: no request context, each certificate with no
+# extensions.
+make a function called tls_sv_certificate takes chain returns msg
+  let entries = []
+  let i = 0
+  while i < list_len(chain) do
+    let entries = entries + tls_u24(list_len(chain[i])) + chain[i] + tls_u16(0)
+    let i = i + 1
+  end
+  let body = [0] + tls_u24(list_len(entries)) + entries
+  let msg = [11] + tls_u24(list_len(body)) + body
+  ensure list_len(msg) == 4 + list_len(body)
+  return msg
+end
+
+# EncryptedExtensions: ALPN when the client offered a protocol the server
+# speaks.
+make a function called tls_sv_encrypted_extensions takes c, exts returns msg
+  let body_exts = []
+  let a = tls_sv_ext(exts, 16)
+  if a[0] then
+    let offered = tls_sv_alpn_names(a[1])
+    let i = 0
+    while (i < list_len(c.alpn)) and (c.alpn_chosen == "") do
+      if contains_item(offered, c.alpn[i]) then
+        c.alpn_chosen = c.alpn[i]
+      end
+      let i = i + 1
+    end
+    if c.alpn_chosen != "" then
+      let name = tls_text_bytes(c.alpn_chosen)
+      let body_exts = tls_ext(16, tls_u16(list_len(name) + 1) + [list_len(name)] + name)
+    end
+  end
+  let body = tls_u16(list_len(body_exts)) + body_exts
+  let msg = [8] + tls_u24(list_len(body)) + body
+  ensure list_len(msg) == 4 + list_len(body)
+  return msg
+end
+
+make a function called tls13_server_handshake takes c returns r
+  let m = tls_next_message(c)
+  if m[0] == "err" then
+    return m
+  end
+  if m[0] != 1 then
+    return tls_sv_fail(c, 10, "the first message is not a ClientHello")
+  end
+  let ch = tls_sv_parse_hello(m[1])
+  if ch[0] != "ok" then
+    return tls_sv_fail(c, 50, ch[2])
+  end
+  let pick = tls_sv_choose(c, ch)
+  if pick[0] == "err" then
+    return tls_sv_fail(c, pick[1], pick[2])
+  end
+  c.suite = pick[1]
+  c.alg = "sha256"
+  c.transcript = m[1]
+  let sid = ch[1]
+  let sent_ccs = false
+  if pick[0] == "retry" then
+    # a HelloRetryRequest naming the group; the transcript starts again from
+    # the first hello's hash (4.4.1)
+    let hrr = tls_sv_server_hello(tls_hrr_random(), sid, c.suite, tls_ext(43, [3, 4]) + tls_ext(51, tls_u16(pick[3])))
+    tls_write_plain(c, 22, hrr)
+    if list_len(sid) > 0 then
+      tls_write_plain(c, 20, [1])
+      let sent_ccs = true
+    end
+    let h1 = tls_reveal_bytes(tls_hash(c.alg, m[1]))
+    c.transcript = [254, 0, 0, list_len(h1)] + h1 + hrr
+    let m = tls_next_message(c)
+    if m[0] == "err" then
+      return m
+    end
+    if m[0] != 1 then
+      return tls_sv_fail(c, 10, "no second ClientHello after the HelloRetryRequest")
+    end
+    let ch = tls_sv_parse_hello(m[1])
+    if ch[0] != "ok" then
+      return tls_sv_fail(c, 50, ch[2])
+    end
+    let second = tls_sv_choose(c, ch)
+    if (second[0] != "ok") or (second[3] != pick[3]) or (second[1] != c.suite) then
+      return tls_sv_fail(c, 47, "the second ClientHello does not answer the HelloRetryRequest")
+    end
+    let pick = second
+    c.transcript = c.transcript + m[1]
+  end
+  let group = pick[3]
+  let peer = pick[4]
+  if list_len(c.private_key) == 32 then
+    let priv = c.private_key
+  else
+    let priv = random_bytes(32)
+  end
+  if group == 29 then
+    if list_len(peer) != 32 then
+      return tls_sv_fail(c, 47, "an x25519 key share of " + list_len(peer) + " bytes")
+    end
+    let base = tls_zeros(32)
+    let base = list_set(base, 0, 9)
+    let mine = tls_reveal_bytes(x25519(priv, base))
+    let shared = x25519(priv, peer)
+  else
+    let mine = tls_p256_public(priv)
+    let shared = tls_p256_shared(priv, peer)
+    if list_len(shared) == 0 then
+      return tls_sv_fail(c, 47, "the client's P-256 key share is not a point on the curve")
+    end
+  end
+  if list_len(c.random) == 32 then
+    let random = c.random
+  else
+    let random = random_bytes(32)
+  end
+  let sh = tls_sv_server_hello(random, sid, c.suite, tls_ext(43, [3, 4]) + tls_ext(51, tls_u16(group) + tls_u16(list_len(mine)) + mine))
+  tls_write_plain(c, 22, sh)
+  if (list_len(sid) > 0) and (not sent_ccs) then
+    # middlebox compatibility (D.4): the client sent a session id
+    tls_write_plain(c, 20, [1])
+  end
+  c.transcript = c.transcript + sh
+  c.sni = tls_sv_sni(tls_sv_ext(ch[3], 0)[1])
+  # the key schedule (7.1), as the client's
+  let hlen = tls_hash_len(c.alg)
+  let early = tls_hkdf_extract(c.alg, [], tls_zeros(hlen))
+  let empty = tls_hash(c.alg, [])
+  let hs = tls_hkdf_extract(c.alg, tls_derive_secret(c.alg, early, "derived", empty), shared)
+  let th = tls_transcript_hash(c)
+  c.c_hs = tls_derive_secret(c.alg, hs, "c hs traffic", th)
+  c.s_hs = tls_derive_secret(c.alg, hs, "s hs traffic", th)
+  let master = tls_hkdf_extract(c.alg, tls_derive_secret(c.alg, hs, "derived", empty), tls_zeros(hlen))
+  let wk = tls_keys_for(c, c.s_hs)
+  c.wkey = wk[0]
+  c.wiv = wk[1]
+  c.wseq = 0
+  let rk = tls_keys_for(c, c.c_hs)
+  c.rkey = rk[0]
+  c.riv = rk[1]
+  c.rseq = 0
+  # the encrypted flight
+  let ee = tls_sv_encrypted_extensions(c, ch[3])
+  tls_write_record(c, 22, ee)
+  c.transcript = c.transcript + ee
+  let cm = tls_sv_certificate(c.chain)
+  tls_write_record(c, 22, cm)
+  c.transcript = c.transcript + cm
+  let cv = tls_sv_certificate_verify(c)
+  tls_write_record(c, 22, cv)
+  c.transcript = c.transcript + cv
+  let s_fin_key = tls_expand_label(c.alg, c.s_hs, "finished", [], hlen)
+  let verify = tls_reveal_bytes(tls_hmac(c.alg, s_fin_key, tls_transcript_hash(c)))
+  let sfin = [20] + tls_u24(hlen) + verify
+  if not tls_write_record(c, 22, sfin) then
+    return tls_err("the connection failed in the handshake")
+  end
+  c.transcript = c.transcript + sfin
+  # the application secrets, from the transcript through the server's Finished
+  let th2 = tls_transcript_hash(c)
+  c.c_ap = tls_derive_secret(c.alg, master, "c ap traffic", th2)
+  c.s_ap = tls_derive_secret(c.alg, master, "s ap traffic", th2)
+  # the client's Finished, under the client's handshake keys
+  let fin = tls_next_message(c)
+  if fin[0] == "err" then
+    return tls_sv_fail(c, 51, fin[2])
+  end
+  if fin[0] != 20 then
+    return tls_sv_fail(c, 10, "no Finished from the client")
+  end
+  let c_fin_key = tls_expand_label(c.alg, c.c_hs, "finished", [], hlen)
+  let want = tls_hmac(c.alg, c_fin_key, th2)
+  let got = der_slice(fin[1], 4, list_len(fin[1]) - 4)
+  if list_len(got) != hlen then
+    return tls_sv_fail(c, 50, "a Finished of the wrong length")
+  end
+  let byte = mod_make(0, 256)
+  let diff = mod_make(0, byte)
+  let i = 0
+  while i < hlen do
+    let diff = diff bor (mod_make(got[i], byte) bxor want[i])
+    let i = i + 1
+  end
+  if mod_reveal(diff) != 0 then
+    return tls_sv_fail(c, 51, "the client's Finished is wrong")
+  end
+  c.transcript = c.transcript + fin[1]
+  # the application keys
+  let wk = tls_keys_for(c, c.s_ap)
+  c.wkey = wk[0]
+  c.wiv = wk[1]
+  c.wseq = 0
+  let rk = tls_keys_for(c, c.c_ap)
+  c.rkey = rk[0]
+  c.riv = rk[1]
+  c.rseq = 0
+  return ["ok"]
+end
