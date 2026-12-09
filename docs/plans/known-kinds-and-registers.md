@@ -242,6 +242,38 @@ below; step 3 (registers) follows once enough slots are known ints.
 
 Each step is measured before the next, with the fixtures under "Measuring".
 
+## A small list made and dropped (#273, 2026-12-09)
+
+`[i, i, i]` made and dropped costs about 250 cycles on Linux (about 2,100
+when #273 was opened; the steps above took most of it). By stages,
+compiled, the cheapest of seven rounds of 100,000 (Windows reads about
+twice Linux's cycles throughout, a bare call included):
+
+| stage | Linux |
+|---|---|
+| `rt_alloc` + `rt_free` | 88 |
+| a list's block instead | +10 |
+| `rt_finalize` instead of `rt_free`, no elements | +90 |
+| three int elements released | +20 |
+| made a value, its elements set, released through `rt_release` | +45 |
+
+`rt_finalize` and `rt_finalize_one` took `cls` and the block as any value:
+their `require` said `cls >= 0` and `block != 0`, so every comparison of
+`cls` kept its type tests and fallback call. Requiring
+`value_class(cls) == 2` and `value_class(block) == 2` there (every caller
+passes a `word_and` or a `mem_load`), and the same of the words
+`rt_release`, `rt_release_last`, `rt_retain`, `rt_free`,
+`rt_release_value_at` and `rt_list_release_elements` take, shrank
+`rt_finalize_one` from 4,246 lines of assembly to 1,078 and `rt_finalize`
+from 2,384 to 1,430. Finalizing an empty list went from about 186 cycles to
+148, and `[i, i, i]` from about 247 to 224, on a machine at 32 to 88% load,
+the two builds timed in turn.
+
+What is left is spread over the helpers' bodies, as above, and step 3's
+registers. On Windows each `rt_context` is an `extern_call` of
+`TlsGetValue` (18 cycles against Linux's 6), and making and dropping a list
+fetches it three times (`rt_alloc`, `rt_finalize`, `rt_free`).
+
 ## The first proposal, in three steps
 
 ### 1. Kinds from `require`
