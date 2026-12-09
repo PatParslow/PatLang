@@ -761,6 +761,9 @@ byte into a field or a field element's low byte out of it.
 - `a / b` is `a` times the inverse of `b`. A `b` with no inverse (one sharing a factor with n)
   stops the program. `pow(m, k)`, for an integer `k`, is `m` multiplied by itself `k` times, and
   for a negative `k` the inverse's power; `pow(m, 0)` is 1 modulo n.
+  `pow(m, e)` for a modint `e` is `m` to the power of e's residue, whatever e's modulus, so
+  a secret exponent stays a modint (`pow(m, mod_make(0, q))` is 1 modulo n). A modint
+  exponent with a base that is not a modint stops the program at pow's `require`.
 - Two modints are equal when their moduli and their residues are; an integer equals a modint
   when it reduces to it. `<` and its relatives, and `%`, stop the program.
 - When n is 2^k, for k from 1 to 64, a modint is a k-bit word: `band`, `bor` and `bxor` act on
@@ -773,7 +776,7 @@ byte into a field or a field element's low byte out of it.
   depends on n alone, never on the residues, and the inverse behind `/` is found in a number of
   steps fixed by n. `pow(m, k)` takes time that depends on n, on the sign of k and on the size
   of its representation (64 bits for an `int`, its number of limbs for a `bigint`), never on
-  its bits. `mod_make` of a modint takes time that depends on the two moduli alone. An
+  its bits; for a modint `k`, on n and k's modulus alone. `mod_make` of a modint takes time that depends on the two moduli alone. An
   integer operand is reduced as `mod_make` reduces it. Whether the program stops (no inverse,
   a count out of range) depends on the values. `mod_make` of an integer, `mod_value` and
   printing convert between modints and other values, and their time may depend on the values

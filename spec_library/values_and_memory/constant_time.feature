@@ -6,6 +6,11 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     When the constant-time check reads it
     Then it reports nothing and exits 0
 
+  Scenario: a power with a secret modint exponent depends on the moduli alone
+    Given a program raising modints modulo a 255-bit prime and modulo 2^32 to modint exponents modulo 2^8, 2^64, 2^256, the prime and the prime less 1, comparing the results only in asserts
+    When the constant-time check reads it
+    Then it reports nothing about the exponents and exits 0
+
   Scenario: a branch on whether two modints are equal is reported
     Given a program with if a == b, for modints a and b
     When the constant-time check reads it
@@ -47,7 +52,7 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     Then it lists whether a candidate k is in range, the message's hash, and r and s as declared reveals, reports nothing, and exits 0
 
   Scenario: RSA-PSS signing has no value-dependent step but the signature
-    Given the tls package's RSA-PSS signing, a square and a multiply for each bit of a secret private exponent
+    Given the tls package's RSA-PSS signing, pow modulo n with the secret private exponent as a modint
     When the constant-time check reads it
     Then it lists the message's hash and the signature as declared reveals, reports nothing, and exits 0
 

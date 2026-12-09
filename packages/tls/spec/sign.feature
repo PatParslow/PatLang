@@ -12,9 +12,9 @@ Feature: tls package: signing for a TLS server's CertificateVerify, with ECDSA P
 
   With an RSA key it signs with RSA-PSS, SHA-256 and MGF1, its salt as long
   as the hash (rsa_pss_rsae_sha256, RFC 8446 4.2.3; RFC 8017 8.1.1). The
-  encoded message raised to the private exponent is a square and a multiply
-  for each of the exponent's bits, modulo n, the bit choosing the product by
-  arithmetic, so the exponent's bits steer no branch or address. With a
+  encoded message raised to the private exponent is `pow` modulo n with the
+  exponent as a modint, whose ladder takes the same steps for every exponent
+  of its length, so the exponent's bits steer no branch or address. With a
   given salt the signature is fixed: the oracle's own RFC 8017 encoding and
   Python's pow give the same bytes.
 

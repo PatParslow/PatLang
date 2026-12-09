@@ -123,13 +123,13 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
   candidate nonce is in range and r and s being its declared reveals. A
   signature costs about a second, compiled, nearly all of it the ladder.
   With an RSA key it signs with RSA-PSS, SHA-256 and a 32-byte salt
-  (`tls_rsa_pss_sign(key, msg)`, RFC 8017 8.1.1): m^d modulo n is a square
-  and a multiply for each bit of d, the bit choosing the product by
-  arithmetic, so it passes the constant-time check too, the signature its
+  (`tls_rsa_pss_sign(key, msg)`, RFC 8017 8.1.1): m^d modulo n is `pow`
+  with d as a modint, whose ladder takes the same steps for every d of its
+  length, so it passes the constant-time check too, the signature its
   declared reveal. It works modulo n rather than by the Chinese remainder
   theorem, whose moduli, the primes, would be secret, and a modint's
-  modulus is public (spec 1.14). A 2048-bit signature costs about 1.2
-  seconds compiled, a 3072-bit one about 4.6.
+  modulus is public (spec 1.14). A 2048-bit signature costs about 0.5
+  seconds compiled, a 3072-bit one about 1.5.
 - `keys.patlang`: a server's credentials from PEM (lists of bytes).
   `tls_server_credentials(chain_pem, key_pem)` gives
   `["ok", [chain, key, leaf]]`, or `["err", "key", why]` when there is no

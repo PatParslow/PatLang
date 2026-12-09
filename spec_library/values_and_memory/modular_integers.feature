@@ -6,6 +6,16 @@ Feature: integers modulo n (spec 1.14)
     When a program prints their class, residues and moduli, their sums, differences, products, quotients, powers and negations, alone and with integers, and compares them, and remakes them modulo other moduli
     Then each prints what the rules of spec 1.14 give
 
+  Scenario: a modint exponent is its residue
+    Given bases modulo a 255-bit prime, 7, 2^32 and 3 * 2^32, and modint exponents modulo 2^8, 2^64, 2^100, the prime, the prime less 1, 6, 12, 3 * 2^70 and 1000005
+    When a program prints each base to its exponents
+    Then each prints the base to the power of the exponent's residue
+
+  Scenario: a modint exponent needs a modint base
+    Given pow(5, mod_make(3, 7))
+    When it is evaluated
+    Then the program stops at that call, naming pow's require clause
+
   Scenario: a modint modulo 2^k is a k-bit word
     Given modints modulo 2^8, 2^32, 2^62 and 2^64
     When a program prints their band, bor, bxor, bnot, shl, shr, rotl and rotr
