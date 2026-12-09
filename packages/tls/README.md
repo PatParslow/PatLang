@@ -79,6 +79,14 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
   `ecdh.patlang`'s ladder. Signing passes the constant-time check, whether a
   candidate nonce is in range and r and s being its declared reveals. A
   signature costs about a second, compiled, nearly all of it the ladder.
+- `keys.patlang`: a server's credentials from PEM (lists of bytes).
+  `tls_server_credentials(chain_pem, key_pem)` gives
+  `["ok", [chain, key, leaf]]`, or `["err", "key", why]` when there is no
+  certificate or key, the key is encrypted, is neither P-256 nor RSA, or does
+  not match the leaf. The chain's CERTIFICATE blocks come leaf first
+  (`tls_chain_from_pem`); the key may be PKCS#8, SEC1 or PKCS#1
+  (`tls_key_from_pem`). Malformed PEM or DER is refused, never a stop.
+  Reading a key is not constant time; it happens once, at start.
 - `x509.patlang`: X.509 certificates (RFC 5280). `x509_parse(der)` reads one,
   and `x509_check_chain(leaf, inters, roots, host, now)` checks a chain from
   the server's leaf through its intermediates to a trusted root, matching the
@@ -89,7 +97,7 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
 ## Tests
 
 `spec/` holds a feature file for each part: `hash.feature`, `sig.feature`,
-`sign.feature` (RFC 6979's vectors), `x509.feature`, `tls13.feature` (RFC 8448's handshake traces, replayed
+`sign.feature` (RFC 6979's vectors), `keys.feature`, `x509.feature`, `tls13.feature` (RFC 8448's handshake traces, replayed
 through a scripted io) and
 `server.feature`, where a Linux build of `spec/live_client.patlang` makes the
 handshake with OpenSSL's `s_server` on this machine's loopback, under WSL.

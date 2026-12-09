@@ -1,0 +1,350 @@
+# A TLS server's credentials from PEM: its certificate chain, leaf first, and
+# its private key as PKCS#8 (PRIVATE KEY, RFC 5208), SEC1 (EC PRIVATE KEY,
+# RFC 5915) or PKCS#1 (RSA PRIVATE KEY, RFC 8017 A.1.2).
+#
+#   tls_pem_blocks(pem)                 -> [[label, der, ok], ...]: each
+#                                          BEGIN/END block, ok false when
+#                                          its base64 is malformed
+#   tls_chain_from_pem(pem)             -> the CERTIFICATE blocks' DER, in order
+#   tls_key_from_pem(pem)               -> ["ok", key] or ["err", "key", why]
+#   tls_server_credentials(chain, key)  -> ["ok", [chain, key, leaf]] or
+#                                          ["err", "key", why]
+#
+# pem is a list of bytes (ints), as read_file_raw gives with bytes_to_list.
+# A key is ["p256", d, public] (d 32 bytes, public the 65-byte point) or
+# ["rsa", n, e, d, p, q, dp, dq, qinv] (integers). Malformed input is an
+# ["err", "key", "malformed: ..."], never a stop.
+#
+# Reading a key is not constant time: the base64 and the DER are decoded with
+# branches on their bytes, once, when the program starts. What a key is used
+# for afterwards (sign.patlang) makes its bytes modints first.
+
+make a function called tls_key_err takes why returns r
+  let r = ["err", "key", why]
+  ensure list_len(r) == 3
+  return r
+end
+
+# The value of a base64 character: 0 to 63, -1 for whitespace, -2 for "=",
+# -3 for anything else.
+make a function called tls_b64 takes c returns v
+  if (c >= 65) and (c <= 90) then
+    return c - 65
+  end
+  if (c >= 97) and (c <= 122) then
+    return c - 71
+  end
+  if (c >= 48) and (c <= 57) then
+    return c + 4
+  end
+  if c == 43 then
+    return 62
+  end
+  if c == 47 then
+    return 63
+  end
+  if (c == 10) or (c == 13) or (c == 32) or (c == 9) then
+    return 0 - 1
+  end
+  if c == 61 then
+    return 0 - 2
+  end
+  return 0 - 3
+end
+
+# Whether the bytes of text (a short ASCII string) are at i in b.
+make a function called tls_bytes_at takes b, i, text returns yes
+  let t = bytes_from_str(text)
+  if i + bytes_len(t) > list_len(b) then
+    return false
+  end
+  let k = 0
+  while k < bytes_len(t) do
+    if b[i + k] != bytes_get(t, k) then
+      return false
+    end
+    let k = k + 1
+  end
+  return true
+end
+
+# The index of the first byte at or after i that ends the line it is in.
+make a function called tls_line_end takes b, i returns at
+  let at = i
+  while (at < list_len(b)) and (b[at] != 10) do
+    let at = at + 1
+  end
+  return at
+end
+
+# "-----BEGIN LABEL-----" at i, up to the line's end: the label, or "" when
+# the line is not such a header.
+make a function called tls_pem_label takes b, i, word returns label
+  let head = "-----" + word + " "
+  if not tls_bytes_at(b, i, head) then
+    return ""
+  end
+  let e = tls_line_end(b, i)
+  # the label runs to the closing dashes
+  let s = sb_new()
+  let k = i + head.length
+  while (k < e) and (b[k] != 45) do
+    sb_push(s, chr(b[k]))
+    let k = k + 1
+  end
+  if not tls_bytes_at(b, k, "-----") then
+    return ""
+  end
+  return sb_str(s)
+end
+
+make a function called tls_pem_blocks takes pem returns blocks
+  require type_of(pem) == "list"
+  let blocks = []
+  let n = list_len(pem)
+  let i = 0
+  while i < n do
+    let label = tls_pem_label(pem, i, "BEGIN")
+    if label == "" then
+      let i = tls_line_end(pem, i) + 1
+    else
+      let i = tls_line_end(pem, i) + 1
+      let der = []
+      let ok = true
+      let acc = 0
+      let bits = 0
+      let done = false
+      let ended = false
+      while (i < n) and (not ended) do
+        if tls_pem_label(pem, i, "END") != "" then
+          if tls_pem_label(pem, i, "END") != label then
+            let ok = false
+          end
+          let ended = true
+          let i = tls_line_end(pem, i) + 1
+        else
+          let v = tls_b64(pem[i])
+          if v >= 0 then
+            if done then
+              let ok = false
+            end
+            let acc = (acc * 64 + v) % 65536
+            let bits = bits + 6
+            if bits >= 8 then
+              let bits = bits - 8
+              let der = list_push(der, (acc shr bits) band 255)
+            end
+          elif v == 0 - 2 then
+            let done = true
+          elif v == 0 - 3 then
+            let ok = false
+          end
+          let i = i + 1
+        end
+      end
+      if not ended then
+        let ok = false
+      end
+      let blocks = list_push(blocks, [label, der, ok])
+    end
+  end
+  ensure type_of(blocks) == "list"
+  return blocks
+end
+
+make a function called tls_chain_from_pem takes pem returns chain
+  require type_of(pem) == "list"
+  let blocks = tls_pem_blocks(pem)
+  let chain = []
+  let i = 0
+  while i < list_len(blocks) do
+    if (blocks[i][0] == "CERTIFICATE") and blocks[i][2] then
+      let chain = list_push(chain, blocks[i][1])
+    end
+    let i = i + 1
+  end
+  ensure type_of(chain) == "list"
+  return chain
+end
+
+# The INTEGER at t (a TLV) as a non-negative integer, or -1 when it is
+# negative.
+make a function called tls_der_int takes b, t returns x
+  if (t[2] > 0) and (b[t[1]] >= 128) then
+    return 0 - 1
+  end
+  return der_uint(b, t[1], t[2])
+end
+
+# PKCS#1's RSAPrivateKey at its SEQUENCE's start.
+make a function called tls_rsa_private takes b, at, end returns r
+  let s = der_expect(b, at, end, 48)
+  if list_len(s) == 0 then
+    return tls_key_err("malformed: RSAPrivateKey")
+  end
+  let vals = []
+  let next = s[1]
+  let k = 0
+  while k < 9 do
+    let t = der_expect(b, next, s[1] + s[2], 2)
+    if list_len(t) == 0 then
+      return tls_key_err("malformed: RSAPrivateKey's integers")
+    end
+    let x = tls_der_int(b, t)
+    if x < 0 then
+      return tls_key_err("malformed: a negative integer")
+    end
+    let vals = list_push(vals, x)
+    let next = t[3]
+    let k = k + 1
+  end
+  if vals[0] != 0 then
+    return tls_key_err("the private key is an RSA key of more than two primes")
+  end
+  if (vals[1] < 3) or (vals[4] * vals[5] != vals[1]) then
+    return tls_key_err("malformed: n is not p times q")
+  end
+  return ["ok", ["rsa", vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8]]]
+end
+
+# SEC1's ECPrivateKey at its SEQUENCE's start; curve is the curve's OID when
+# PKCS#8 gave it, "" when the key must name it.
+make a function called tls_ec_private takes b, at, end, curve returns r
+  let s = der_expect(b, at, end, 48)
+  if list_len(s) == 0 then
+    return tls_key_err("malformed: ECPrivateKey")
+  end
+  let send = s[1] + s[2]
+  let v = der_expect(b, s[1], send, 2)
+  if (list_len(v) == 0) or (tls_der_int(b, v) != 1) then
+    return tls_key_err("malformed: ECPrivateKey's version")
+  end
+  let o = der_expect(b, v[3], send, 4)
+  if (list_len(o) == 0) or (o[2] < 1) then
+    return tls_key_err("malformed: ECPrivateKey's key")
+  end
+  let next = o[3]
+  let named = curve
+  if next < send then
+    let p = der_expect(b, next, send, 160)
+    if list_len(p) > 0 then
+      let oid = der_expect(b, p[1], p[1] + p[2], 6)
+      if list_len(oid) == 0 then
+        return tls_key_err("malformed: ECPrivateKey's curve")
+      end
+      let named = der_oid(b, oid[1], oid[2])
+    end
+  end
+  if named != "1.2.840.10045.3.1.7" then
+    return tls_key_err("the private key is not a P-256 or RSA key")
+  end
+  if o[2] > 32 then
+    return tls_key_err("malformed: a P-256 key longer than 32 bytes")
+  end
+  # the key as 32 bytes, zeros in front of a shorter one
+  let d = []
+  let k = 0
+  while k < 32 - o[2] do
+    let d = list_push(d, 0)
+    let k = k + 1
+  end
+  let d = d + der_slice(b, o[1], o[2])
+  let x = tls_bytes_int(d)
+  if (x < 1) or (x >= tls_curve("p256")[5]) then
+    return tls_key_err("malformed: the key is not below the group's order")
+  end
+  return ["ok", ["p256", d, tls_p256_public(d)]]
+end
+
+# PKCS#8's PrivateKeyInfo.
+make a function called tls_pkcs8_private takes b returns r
+  let n = list_len(b)
+  let s = der_expect(b, 0, n, 48)
+  if list_len(s) == 0 then
+    return tls_key_err("malformed: PrivateKeyInfo")
+  end
+  let send = s[1] + s[2]
+  let v = der_expect(b, s[1], send, 2)
+  if list_len(v) == 0 then
+    return tls_key_err("malformed: PrivateKeyInfo's version")
+  end
+  let alg = der_expect(b, v[3], send, 48)
+  if list_len(alg) == 0 then
+    return tls_key_err("malformed: PrivateKeyInfo's algorithm")
+  end
+  let oid = der_expect(b, alg[1], alg[1] + alg[2], 6)
+  if list_len(oid) == 0 then
+    return tls_key_err("malformed: PrivateKeyInfo's algorithm")
+  end
+  let kind = der_oid(b, oid[1], oid[2])
+  let o = der_expect(b, alg[3], send, 4)
+  if list_len(o) == 0 then
+    return tls_key_err("malformed: PrivateKeyInfo's key")
+  end
+  if kind == "1.2.840.113549.1.1.1" then
+    return tls_rsa_private(b, o[1], o[1] + o[2])
+  end
+  if kind == "1.2.840.10045.2.1" then
+    let c = der_expect(b, oid[3], alg[1] + alg[2], 6)
+    if list_len(c) == 0 then
+      return tls_key_err("malformed: the EC key's curve")
+    end
+    return tls_ec_private(b, o[1], o[1] + o[2], der_oid(b, c[1], c[2]))
+  end
+  return tls_key_err("the private key is not a P-256 or RSA key")
+end
+
+make a function called tls_key_from_pem takes pem returns r
+  require type_of(pem) == "list"
+  let blocks = tls_pem_blocks(pem)
+  let i = 0
+  while i < list_len(blocks) do
+    let label = blocks[i][0]
+    if (label == "PRIVATE KEY") or (label == "EC PRIVATE KEY") or (label == "RSA PRIVATE KEY") or (label == "ENCRYPTED PRIVATE KEY") then
+      if label == "ENCRYPTED PRIVATE KEY" then
+        return tls_key_err("the private key is encrypted")
+      end
+      if not blocks[i][2] then
+        return tls_key_err("malformed: the key's base64")
+      end
+      let b = blocks[i][1]
+      if label == "PRIVATE KEY" then
+        return tls_pkcs8_private(b)
+      end
+      if label == "EC PRIVATE KEY" then
+        return tls_ec_private(b, 0, list_len(b), "")
+      end
+      return tls_rsa_private(b, 0, list_len(b))
+    end
+    let i = i + 1
+  end
+  return tls_key_err("no private key")
+end
+
+make a function called tls_server_credentials takes chain_pem, key_pem returns r
+  require (type_of(chain_pem) == "list") and (type_of(key_pem) == "list")
+  let chain = tls_chain_from_pem(chain_pem)
+  if list_len(chain) == 0 then
+    return tls_key_err("no certificate")
+  end
+  let p = x509_parse(chain[0])
+  if p[0] != "ok" then
+    return tls_key_err("the certificate does not read: " + p[2])
+  end
+  let leaf = p[1]
+  let k = tls_key_from_pem(key_pem)
+  if k[0] != "ok" then
+    return k
+  end
+  let key = k[1]
+  let matches = false
+  if key[0] == "p256" then
+    let matches = (leaf.key_alg == "1.2.840.10045.2.1") and (leaf.key_curve == "p256") and (leaf.key_point == key[2])
+  elif leaf.key_alg == "1.2.840.113549.1.1.1" then
+    let matches = (tls_bytes_int(leaf.key_n_bytes) == key[1]) and (tls_bytes_int(leaf.key_e_bytes) == key[2])
+  end
+  if not matches then
+    return tls_key_err("the private key does not match the certificate")
+  end
+  return ["ok", [chain, key, leaf]]
+end

@@ -237,6 +237,153 @@ make a function called st_tg_range takes ctx returns ok
   return expect(ctx, "in range", got, [false, true, true, true, false, false, false])
 end
 
+# ---- keys.feature: a server's key and chain from PEM ----
+
+# A test PKI file's bytes, by its name with its extension.
+make a function called tk_file takes name returns bytes
+  return bytes_to_list(read_file_raw("packages/tls/spec/data/certs/" + name))
+end
+
+# A key's PEM: a test PKI file, or one the oracle writes under spec_out():
+# "encrypted" (leaf_ec.key under a password), "p384" (a new P-384 key), or
+# NAME.key:traditional (SEC1 or PKCS#1).
+make a function called tk_key takes name returns bytes
+  let out = spec_out() + "/tls_keys_" + tl_split(tl_split(name, ":")[0], ".")[0]
+  if name == "encrypted" then
+    let out = out + ".pem"
+    tl_py(["keyform", "packages/tls/spec/data/certs/leaf_ec.key", out, "encrypted"])
+  elif name == "p384" then
+    let out = out + ".pem"
+    tl_py(["keyform", "-", out, "p384"])
+  elif str_ends_with(name, ":traditional") then
+    let out = out + "_traditional.pem"
+    tl_py(["keyform", "packages/tls/spec/data/certs/" + tl_split(name, ":")[0], out, "traditional"])
+  else
+    return tk_file(name)
+  end
+  return bytes_to_list(read_file_raw(out))
+end
+
+# The PEM's first line, as text.
+make a function called tk_first_line takes pem returns line
+  let b = sb_new()
+  let i = 0
+  while (i < list_len(pem)) and (pem[i] != 10) and (pem[i] != 13) do
+    sb_push(b, chr(pem[i]))
+    let i = i + 1
+  end
+  return sb_str(b)
+end
+
+# Whether the key reads as kind and serves with the leaf's chain.
+make a function called tk_serves takes ctx, leaf, key, kind, label returns ok
+  let pem = tk_key(key)
+  let k = tls_key_from_pem(pem)
+  let c = tls_server_credentials(tk_file(leaf), pem)
+  let got = [tk_first_line(pem), k[0], "", c[0]]
+  if k[0] == "ok" then
+    let got = list_set(got, 2, k[1][0])
+  end
+  if c[0] != "ok" then
+    let got = list_set(got, 3, c[2])
+  end
+  return expect(ctx, key + " with " + leaf, got, ["-----BEGIN " + label + "-----", "ok", kind, "ok"])
+end
+
+make a function called st_tk_ec takes ctx returns ok
+  let a = tk_serves(ctx, "leaf_ec.pem", "leaf_ec.key", "p256", "PRIVATE KEY")
+  let b = tk_serves(ctx, "leaf_ec.pem", "leaf_ec.key:traditional", "p256", "EC PRIVATE KEY")
+  return a and b
+end
+
+make a function called st_tk_rsa takes ctx returns ok
+  let a = tk_serves(ctx, "leaf_rsa.pem", "leaf_rsa.key", "rsa", "PRIVATE KEY")
+  let b = tk_serves(ctx, "leaf_rsa.pem", "leaf_rsa.key:traditional", "rsa", "RSA PRIVATE KEY")
+  return a and b
+end
+
+make a function called st_tk_chain takes ctx returns ok
+  let chain = tls_chain_from_pem(tk_file("leaf_ec.pem") + tk_file("chain_ec.pem"))
+  let got = [list_len(chain), false, false]
+  if list_len(chain) == 2 then
+    let got = [2, chain[0] == tl_cert("leaf_ec"), chain[1] == tl_cert("inter")]
+  end
+  return expect(ctx, "chain_ec.pem", got, [2, true, true])
+end
+
+make a function called st_tk_refusals takes ctx returns ok
+  let lines = split_lines(step_doc(ctx))
+  let all = true
+  let i = 0
+  while i < list_len(lines) do
+    if str_trim(lines[i]) != "" then
+      let f = tl_split(lines[i], "|")
+      let r = tls_server_credentials(tk_file(f[0]), tk_key(f[1]))
+      let why = "accepted"
+      if r[0] != "ok" then
+        let why = r[2]
+      end
+      if not expect(ctx, f[0] + " with " + f[1] + " refused as " + f[2] + " (" + why + ")", str_starts_with(why, f[2]), true) then
+        let all = false
+      end
+    end
+    let i = i + 1
+  end
+  return all
+end
+
+# The PEM with one change: a base64 character (one in the body) changed, a
+# line removed, or the end cut off.
+make a function called tk_mangle takes pem, k returns bad
+  let n = list_len(pem)
+  let at = tl_rand(n)
+  if k % 3 == 0 then
+    let c = pem[at]
+    if (c != 10) and (c != 13) and (c != 45) then
+      let c = 65 + tl_rand(26)
+    end
+    return list_set(pem, at, c)
+  end
+  if k % 3 == 1 then
+    # the line holding at, removed
+    let start = at
+    while (start > 0) and (pem[start - 1] != 10) do
+      let start = start - 1
+    end
+    let finish = at
+    while (finish < n) and (pem[finish] != 10) do
+      let finish = finish + 1
+    end
+    let bad = []
+    let j = 0
+    while j < n do
+      if (j < start) or (j > finish) then
+        let bad = list_push(bad, pem[j])
+      end
+      let j = j + 1
+    end
+    return bad
+  end
+  return der_slice(pem, 0, at)
+end
+
+make a function called st_tk_fuzz takes ctx returns ok
+  let keys = [tk_file("leaf_ec.key"), tk_file("leaf_rsa.key")]
+  let read = 0
+  let refused = 0
+  let k = 0
+  while k < 300 do
+    let r = tls_key_from_pem(tk_mangle(keys[k % 2], (k - k % 2) / 2))
+    if r[0] == "ok" then
+      let read = read + 1
+    elif r[0] == "err" then
+      let refused = refused + 1
+    end
+    let k = k + 1
+  end
+  return expect(ctx, "each of the 300 read or refused (" + read + " read, " + refused + " refused)", read + refused, 300)
+end
+
 # ---- sig.feature: RSA and ECDSA ----
 
 # An integer from the oracle's hex (any number of digits).
@@ -836,6 +983,11 @@ make a function called register_tls_steps takes ctx returns ok
   step(ctx, "a PSS signature cryptography makes with a fresh 2048-bit key and a 32-byte salt verifies, and is refused with the message changed, a byte of the signature changed, or another key", "st_ts_pss")
   step(ctx, "for each curve, a signature cryptography makes with a fresh key verifies, and is refused with the message changed, r or s changed, another key, r or s zero, or r equal to the group's order", "st_ts_ecdsa")
   step(ctx, "of 0, 1, n - 2, n - 1, n, n + 1 and 2^256 - 1 as 32 bytes, exactly 1, n - 2 and n - 1 are in range", "st_tg_range")
+  step(ctx, "leaf_ec.key reads as a P-256 key matching leaf_ec, as PKCS#8 and as SEC1", "st_tk_ec")
+  step(ctx, "leaf_rsa.key reads as an RSA key matching leaf_rsa, as PKCS#8 and as PKCS#1", "st_tk_rsa")
+  step(ctx, "leaf_ec.pem followed by chain_ec.pem reads as leaf_ec.der then inter.der", "st_tk_chain")
+  step(ctx, "each pairing is refused, its reason starting as given (chain, key, reason):", "st_tk_refusals")
+  step(ctx, "300 copies of leaf_ec.key and leaf_rsa.key with a base64 character changed, a line removed, or the end cut off each read as a key or are refused, and the program goes on", "st_tk_fuzz")
   step(ctx, "the P-256 private key \"{hex}\"", "st_tg_key")
   step(ctx, "its public key is x \"{x}\" and y \"{y}\"", "st_tg_public")
   step(ctx, "signing \"{text}\" uses k \"{k}\" and gives r \"{r}\" and s \"{s}\"", "st_tg_sign")
@@ -860,4 +1012,4 @@ end
 let ctx = ctx_new()
 register_tls_steps(ctx)
 # --list names the feature files (the gates run each); a failure exits 1
-run_suite(ctx, ["packages/tls/spec/hash.feature", "packages/tls/spec/sig.feature", "packages/tls/spec/sign.feature", "packages/tls/spec/x509.feature", "packages/tls/spec/tls13.feature", "packages/tls/spec/server.feature"], argv())
+run_suite(ctx, ["packages/tls/spec/hash.feature", "packages/tls/spec/sig.feature", "packages/tls/spec/sign.feature", "packages/tls/spec/keys.feature", "packages/tls/spec/x509.feature", "packages/tls/spec/tls13.feature", "packages/tls/spec/server.feature"], argv())

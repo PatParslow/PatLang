@@ -4,6 +4,9 @@
     py -3 -I oracle.py ecsign p256|p384 MSG            -> x y r s (hex), a fresh key
     py -3 -I oracle.py ecpub p256|p384 D               -> x y (hex) of the private key D
     py -3 -I oracle.py p256verify QX QY MSG R S        -> true or false: ECDSA P-256 with SHA-256
+    py -3 -I oracle.py keyform IN OUT FORM             -> writes the PEM key IN to OUT as FORM:
+      traditional (SEC1 or PKCS#1), encrypted (PKCS#8 under a password),
+      or p384 (a new P-384 key, IN unread)
     py -3 -I oracle.py p256dh D PEER                   -> the shared x (hex), private key D, peer share PEER
     py -3 -I oracle.py hash ALG DATA                   (sha256 or sha384) -> digest hex
     py -3 -I oracle.py hkdf ALG IKM SALT INFO LENGTH                -> output key hex
@@ -65,6 +68,21 @@ def main(argv):
             print("true")
         except InvalidSignature:
             print("false")
+    elif op == "keyform":
+        from cryptography.hazmat.primitives import serialization
+        if argv[4] == "p384":
+            key = ec.generate_private_key(ec.SECP384R1())
+            fmt, enc = serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        else:
+            with open(argv[2], "rb") as f:
+                key = serialization.load_pem_private_key(f.read(), None)
+            if argv[4] == "traditional":
+                fmt, enc = serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+            else:
+                fmt, enc = serialization.PrivateFormat.PKCS8, serialization.BestAvailableEncryption(b"test password")
+        with open(argv[3], "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, fmt, enc))
+        print("ok")
     elif op == "p256dh":
         # the shared x (hex) of private key D with the peer's share (04 || x || y, hex)
         key = ec.derive_private_key(int(argv[2], 16), ec.SECP256R1())
