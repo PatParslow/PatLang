@@ -1,13 +1,22 @@
-Feature: tls package: ECDSA signing on P-256 with SHA-256, for a TLS server's CertificateVerify
+Feature: tls package: signing for a TLS server's CertificateVerify, with ECDSA P-256 and RSA-PSS
   A server proves it holds its certificate's key by signing the handshake.
-  The nonce k is derived from the private key and the message's hash
-  (RFC 6979 section 3.2, HMAC-SHA-256), so signing needs no random source and
-  a repeated or guessable k cannot give the key away. The key, k and the
-  arithmetic on them are modints: k times the generator is the Montgomery
-  ladder ECDHE uses, and k's inverse modulo n is a power with a public
-  exponent, so no step's time or address depends on the key. The known
-  answers are RFC 6979's appendix A.2.5; Python's cryptography checks
-  signatures made under random keys.
+  With a P-256 key it signs with ECDSA and SHA-256. The nonce k is derived
+  from the private key and the message's hash (RFC 6979 section 3.2,
+  HMAC-SHA-256), so signing needs no random source and a repeated or
+  guessable k cannot give the key away. The key, k and the arithmetic on
+  them are modints: k times the generator is the Montgomery ladder ECDHE
+  uses, and k's inverse modulo n is a power with a public exponent, so no
+  step's time or address depends on the key. The known answers are RFC
+  6979's appendix A.2.5; Python's cryptography checks signatures made under
+  random keys.
+
+  With an RSA key it signs with RSA-PSS, SHA-256 and MGF1, its salt as long
+  as the hash (rsa_pss_rsae_sha256, RFC 8446 4.2.3; RFC 8017 8.1.1). The
+  encoded message raised to the private exponent is a square and a multiply
+  for each of the exponent's bits, modulo n, the bit choosing the product by
+  arithmetic, so the exponent's bits steer no branch or address. With a
+  given salt the signature is fixed: the oracle's own RFC 8017 encoding and
+  Python's pow give the same bytes.
 
   Scenario: RFC 6979's P-256 key signs "sample" and "test" with SHA-256 as the RFC gives
     Given the P-256 private key "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
@@ -20,3 +29,9 @@ Feature: tls package: ECDSA signing on P-256 with SHA-256, for a TLS server's Ce
 
   Scenario: a candidate k is taken exactly when it is in [1, n - 1]
     Then of 0, 1, n - 2, n - 1, n, n + 1 and 2^256 - 1 as 32 bytes, exactly 1, n - 2 and n - 1 are in range
+
+  Scenario: RSA-PSS with a given salt signs as RFC 8017's encoding and Python's pow do
+    Then leaf_rsa.key signs messages of lengths 0, 1, 55, 64 and 200 with the salt 00 01 .. 1f as the oracle does
+
+  Scenario: RSA-PSS signatures with random salts verify with cryptography and with tls_rsa_pss_verify
+    Then for leaf_rsa.key and a new 3072-bit key, each signature of messages of lengths 0, 1 and 200 verifies with cryptography and with tls_rsa_pss_verify, is refused by both for the message changed, and differs from a second signature of the same message

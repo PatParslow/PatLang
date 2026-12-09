@@ -237,6 +237,71 @@ make a function called st_tg_range takes ctx returns ok
   return expect(ctx, "in range", got, [false, true, true, true, false, false, false])
 end
 
+# An RSA key's PEM file: leaf_rsa.key, or "rsa3072", a new key the oracle
+# writes under spec_out().
+make a function called tg_rsa_file takes name returns path
+  if name == "rsa3072" then
+    let path = spec_out() + "/tls_keys_rsa3072.pem"
+    tl_py(["keyform", "-", path, "rsa3072"])
+    return path
+  end
+  return "packages/tls/spec/data/certs/" + name
+end
+
+make a function called tg_rsa_key takes path returns key
+  let r = tls_key_from_pem(bytes_to_list(read_file_raw(path)))
+  return r[1]
+end
+
+make a function called st_tg_pss_fixed takes ctx returns ok
+  let path = tg_rsa_file("leaf_rsa.key")
+  let key = tg_rsa_key(path)
+  let salt = []
+  let i = 0
+  while i < 32 do
+    let salt = list_push(salt, i)
+    let i = i + 1
+  end
+  let all = true
+  let lengths = [0, 1, 55, 64, 200]
+  let i = 0
+  while i < list_len(lengths) do
+    let msg = random_bytes(lengths[i])
+    let got = tls_hex(tls_rsa_pss_sign_salted(key, msg, salt))
+    let want = tl_py(["psssign", path, tl_hx(msg), tl_hx(salt)])
+    if not expect(ctx, "length " + lengths[i], got, want) then
+      let all = false
+    end
+    let i = i + 1
+  end
+  return all
+end
+
+make a function called st_tg_pss_random takes ctx returns ok
+  let all = true
+  let names = ["leaf_rsa.key", "rsa3072"]
+  let j = 0
+  while j < list_len(names) do
+    let path = tg_rsa_file(names[j])
+    let key = tg_rsa_key(path)
+    let lengths = [0, 1, 200]
+    let i = 0
+    while i < list_len(lengths) do
+      let msg = random_bytes(lengths[i])
+      let other = list_push(msg, 1)
+      let sig = tls_rsa_pss_sign(key, msg)
+      let again = tls_rsa_pss_sign(key, msg)
+      let got = [tl_py(["pssverify", path, tl_hx(msg), tls_hex(sig)]), tls_rsa_pss_verify(key[1], key[2], "sha256", msg, sig), tl_py(["pssverify", path, tl_hx(other), tls_hex(sig)]), tls_rsa_pss_verify(key[1], key[2], "sha256", other, sig), sig == again]
+      if not expect(ctx, names[j] + ", length " + lengths[i], got, ["true", true, "false", false, false]) then
+        let all = false
+      end
+      let i = i + 1
+    end
+    let j = j + 1
+  end
+  return all
+end
+
 # ---- keys.feature: a server's key and chain from PEM ----
 
 # A test PKI file's bytes, by its name with its extension.
@@ -387,6 +452,12 @@ end
 # ---- serving.feature: the server ----
 
 # leaf_ec's credentials: its chain (leaf_ec, then inter) and its key.
+# leaf_rsa's: leaf_rsa, then inter, and its key.
+make a function called tv_rsa_creds returns creds
+  let r = tls_server_credentials(tk_file("leaf_rsa.pem") + tk_file("chain_ec.pem"), tk_file("leaf_rsa.key"))
+  return r[1]
+end
+
 make a function called tv_creds returns creds
   let r = tls_server_credentials(tk_file("leaf_ec.pem") + tk_file("chain_ec.pem"), tk_file("leaf_ec.key"))
   return r[1]
@@ -421,8 +492,7 @@ end
 
 # Our client against a server in a thread: [client verdict, what the client
 # read, the server's result].
-make a function called tv_pair takes suites, groups returns r
-  let creds = tv_creds()
+make a function called tv_pair takes creds, suites, groups returns r
   let port = tcp_listen(0)
   let t = thread_spawn(|| do return tv_serve(port, creds, suites, groups) end)
   let conn = tcp_connect("127.0.0.1", port)
@@ -447,17 +517,16 @@ make a function called tv_pair takes suites, groups returns r
 end
 
 make a function called st_tv_pair takes ctx returns ok
-  let a = expect(ctx, "ChaCha20-Poly1305", tv_pair([4867], [29, 23]), ["ok", "hello from the server", ["ok", "hello from the client", 4867]])
-  let b = expect(ctx, "AES-128-GCM", tv_pair([4865], [29, 23]), ["ok", "hello from the server", ["ok", "hello from the client", 4865]])
+  let a = expect(ctx, "ChaCha20-Poly1305", tv_pair(tv_creds(), [4867], [29, 23]), ["ok", "hello from the server", ["ok", "hello from the client", 4867]])
+  let b = expect(ctx, "AES-128-GCM", tv_pair(tv_creds(), [4865], [29, 23]), ["ok", "hello from the server", ["ok", "hello from the client", 4865]])
   return a and b
 end
 
 make a function called st_tv_hrr takes ctx returns ok
-  return expect(ctx, "P-256 after a HelloRetryRequest", tv_pair([4867, 4865], [23]), ["ok", "hello from the server", ["ok", "hello from the client", 4867]])
+  return expect(ctx, "P-256 after a HelloRetryRequest", tv_pair(tv_creds(), [4867, 4865], [23]), ["ok", "hello from the server", ["ok", "hello from the client", 4867]])
 end
 
-make a function called tv_python takes suite returns r
-  let creds = tv_creds()
+make a function called tv_python takes creds, suite returns r
   let port = tcp_listen(0)
   let t = thread_spawn(|| do return tv_serve(port, creds, [suite], [29, 23]) end)
   let out = tl_py(["sslclient", "" + port, "packages/tls/spec/data/certs/root.pem"])
@@ -467,8 +536,8 @@ make a function called tv_python takes suite returns r
 end
 
 make a function called st_tv_python takes ctx returns ok
-  let a = expect(ctx, "Python with ChaCha20-Poly1305", tv_python(4867), ["TLSv1.3 TLS_CHACHA20_POLY1305_SHA256 hello from the server", "ok", "hello from python"])
-  let b = expect(ctx, "Python with AES-128-GCM", tv_python(4865), ["TLSv1.3 TLS_AES_128_GCM_SHA256 hello from the server", "ok", "hello from python"])
+  let a = expect(ctx, "Python with ChaCha20-Poly1305", tv_python(tv_creds(), 4867), ["TLSv1.3 TLS_CHACHA20_POLY1305_SHA256 hello from the server", "ok", "hello from python"])
+  let b = expect(ctx, "Python with AES-128-GCM", tv_python(tv_creds(), 4865), ["TLSv1.3 TLS_AES_128_GCM_SHA256 hello from the server", "ok", "hello from python"])
   return a and b
 end
 
@@ -477,6 +546,18 @@ end
 # "groups" (P-384 alone), "signatures" (RSA-PSS alone), "not a ClientHello"
 # (a ServerHello's type), anything else as a client would send. The x25519
 # share is priv's.
+make a function called st_tv_rsa takes ctx returns ok
+  let creds = tv_rsa_creds()
+  let a = expect(ctx, "our client", tv_pair(creds, [4867, 4865], [29, 23]), ["ok", "hello from the server", ["ok", "hello from the client", 4867]])
+  let b = expect(ctx, "Python", tv_python(creds, 4867), ["TLSv1.3 TLS_CHACHA20_POLY1305_SHA256 hello from the server", "ok", "hello from python"])
+  return a and b
+end
+
+make a function called st_tv_rsa_refused takes ctx returns ok
+  let why = tv_refused(tv_hello("ecdsa signatures", random_bytes(32)), tv_rsa_creds())
+  return expect(ctx, "refused (" + why + ")", str_starts_with(why, "the client does not take an RSA-PSS signature"), true)
+end
+
 make a function called tv_hello takes case, priv returns record
   let base = tls_zeros(32)
   let base = list_set(base, 0, 9)
@@ -491,6 +572,8 @@ make a function called tv_hello takes case, priv returns record
   let schemes = [4, 3, 8, 4]
   if case == "signatures" then
     let schemes = [8, 4]
+  elif case == "ecdsa signatures" then
+    let schemes = [4, 3]
   end
   let suites = tls_u16(4867) + tls_u16(4865)
   if case == "suites" then
@@ -512,8 +595,8 @@ make a function called tv_hello takes case, priv returns record
   return record
 end
 
-make a function called tv_refused takes script returns why
-  let s = tls13_server_new(tls_io_script(script), tv_creds())
+make a function called tv_refused takes script, creds returns why
+  let s = tls13_server_new(tls_io_script(script), creds)
   let h = tls13_server_handshake(s)
   if h[0] == "ok" then
     return "accepted"
@@ -528,7 +611,7 @@ make a function called st_tv_refusals takes ctx returns ok
   while i < list_len(lines) do
     if str_trim(lines[i]) != "" then
       let f = tl_split(lines[i], "|")
-      let why = tv_refused(tv_hello(f[0], random_bytes(32)))
+      let why = tv_refused(tv_hello(f[0], random_bytes(32)), tv_creds())
       if not expect(ctx, f[0] + " refused as " + f[1] + " (" + why + ")", str_starts_with(why, f[1]), true) then
         let all = false
       end
@@ -541,7 +624,7 @@ end
 make a function called st_tv_bad_finished takes ctx returns ok
   # a record of the right type whose bytes are not the client's Finished
   let junk = [23, 3, 3, 0, 40] + random_bytes(40)
-  let why = tv_refused(tv_hello("", random_bytes(32)) + junk)
+  let why = tv_refused(tv_hello("", random_bytes(32)) + junk, tv_creds())
   return expect(ctx, "refused (" + why + ")", str_starts_with(why, "a record did not decrypt"), true)
 end
 
@@ -1157,6 +1240,10 @@ make a function called register_tls_steps takes ctx returns ok
   step(ctx, "a server offering P-256 alone completes the handshake with our client, which offered x25519 first", "st_tv_hrr")
   step(ctx, "Python's ssl, trusting the test root, reads the server's reply over TLSv1.3 with TLS_CHACHA20_POLY1305_SHA256, then TLS_AES_128_GCM_SHA256", "st_tv_python")
   step(ctx, "each ClientHello is refused, the reason starting as given (case, reason):", "st_tv_refusals")
+  step(ctx, "a server with leaf_rsa and its chain completes the handshake with our client, and Python's ssl reads its reply over TLSv1.3", "st_tv_rsa")
+  step(ctx, "a server with leaf_rsa refuses a ClientHello offering ECDSA P-256 alone, saying the client does not take an RSA-PSS signature", "st_tv_rsa_refused")
+  step(ctx, "leaf_rsa.key signs messages of lengths 0, 1, 55, 64 and 200 with the salt 00 01 .. 1f as the oracle does", "st_tg_pss_fixed")
+  step(ctx, "for leaf_rsa.key and a new 3072-bit key, each signature of messages of lengths 0, 1 and 200 verifies with cryptography and with tls_rsa_pss_verify, is refused by both for the message changed, and differs from a second signature of the same message", "st_tg_pss_random")
   step(ctx, "a server whose client's Finished does not decrypt refuses it, saying a record did not decrypt", "st_tv_bad_finished")
   step(ctx, "the P-256 private key \"{hex}\"", "st_tg_key")
   step(ctx, "its public key is x \"{x}\" and y \"{y}\"", "st_tg_public")

@@ -46,6 +46,11 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     When the constant-time check reads it
     Then it lists whether a candidate k is in range, the message's hash, and r and s as declared reveals, reports nothing, and exits 0
 
+  Scenario: RSA-PSS signing has no value-dependent step but the signature
+    Given the tls package's RSA-PSS signing, a square and a multiply for each bit of a secret private exponent
+    When the constant-time check reads it
+    Then it lists the message's hash and the signature as declared reveals, reports nothing, and exits 0
+
   Scenario: the TLS 1.3 key schedule has no value-dependent step
     Given HKDF-Extract, Derive-Secret and HKDF-Expand-Label from the tls package, with SHA-256 and SHA-384, on a secret shared secret
     When the constant-time check reads it

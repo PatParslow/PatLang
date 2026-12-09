@@ -18,6 +18,10 @@ Feature: tls package: the TLS 1.3 server (RFC 8446)
   Scenario: Python's ssl module completes the handshake with our server
     Then Python's ssl, trusting the test root, reads the server's reply over TLSv1.3 with TLS_CHACHA20_POLY1305_SHA256, then TLS_AES_128_GCM_SHA256
 
+  Scenario: a server with an RSA key signs with RSA-PSS
+    Then a server with leaf_rsa and its chain completes the handshake with our client, and Python's ssl reads its reply over TLSv1.3
+    And a server with leaf_rsa refuses a ClientHello offering ECDSA P-256 alone, saying the client does not take an RSA-PSS signature
+
   Scenario: what the server refuses, each saying why
     Then each ClientHello is refused, the reason starting as given (case, reason):
       """

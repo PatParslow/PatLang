@@ -9,7 +9,12 @@
       python" and prints the version, the cipher and the reply; or "error: WHY"
     py -3 -I oracle.py keyform IN OUT FORM             -> writes the PEM key IN to OUT as FORM:
       traditional (SEC1 or PKCS#1), encrypted (PKCS#8 under a password),
-      or p384 (a new P-384 key, IN unread)
+      p384 (a new P-384 key, IN unread) or rsa3072 (a new RSA key, IN unread)
+    py -3 -I oracle.py psssign KEYFILE MSG SALT        -> the RSA-PSS signature (hex) of MSG with
+      SHA-256 and the salt SALT, under the PEM key KEYFILE: RFC 8017 9.1.1's
+      encoding written out here, raised to d with Python's pow
+    py -3 -I oracle.py pssverify KEYFILE MSG SIG       -> true or false: cryptography's RSA-PSS
+      check (SHA-256, MGF1, a 32-byte salt) under the PEM key KEYFILE's public key
     py -3 -I oracle.py p256dh D PEER                   -> the shared x (hex), private key D, peer share PEER
     py -3 -I oracle.py hash ALG DATA                   (sha256 or sha384) -> digest hex
     py -3 -I oracle.py hkdf ALG IKM SALT INFO LENGTH                -> output key hex
@@ -98,6 +103,9 @@ def main(argv):
         if argv[4] == "p384":
             key = ec.generate_private_key(ec.SECP384R1())
             fmt, enc = serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        elif argv[4] == "rsa3072":
+            key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+            fmt, enc = serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
         else:
             with open(argv[2], "rb") as f:
                 key = serialization.load_pem_private_key(f.read(), None)
@@ -108,6 +116,35 @@ def main(argv):
         with open(argv[3], "wb") as f:
             f.write(key.private_bytes(serialization.Encoding.PEM, fmt, enc))
         print("ok")
+    elif op == "psssign":
+        from cryptography.hazmat.primitives import serialization
+        with open(argv[2], "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), None)
+        n, d = key.public_key().public_numbers().n, key.private_numbers().d
+        salt = bytes.fromhex(argv[4])
+        em_bits = n.bit_length() - 1
+        em_len = (em_bits + 7) // 8
+        m_hash = hashlib.sha256(h(argv[3])).digest()
+        hh = hashlib.sha256(bytes(8) + m_hash + salt).digest()
+        db = bytes(em_len - len(salt) - 32 - 2) + bytes([1]) + salt
+        mask, c = b"", 0
+        while len(mask) < len(db):
+            mask += hashlib.sha256(hh + c.to_bytes(4, "big")).digest()
+            c += 1
+        masked = bytearray(x ^ y for x, y in zip(db, mask))
+        masked[0] &= 0xFF >> (8 * em_len - em_bits)
+        em = bytes(masked) + hh + bytes([0xBC])
+        k = (n.bit_length() + 7) // 8
+        print(pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big").hex())
+    elif op == "pssverify":
+        from cryptography.hazmat.primitives import serialization
+        with open(argv[2], "rb") as f:
+            pub = serialization.load_pem_private_key(f.read(), None).public_key()
+        try:
+            pub.verify(bytes.fromhex(argv[4]), h(argv[3]), padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
+            print("true")
+        except InvalidSignature:
+            print("false")
     elif op == "p256dh":
         # the shared x (hex) of private key D with the peer's share (04 || x || y, hex)
         key = ec.derive_private_key(int(argv[2], 16), ec.SECP256R1())

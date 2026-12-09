@@ -89,10 +89,10 @@ end
   for and `s.alpn_chosen` the protocol agreed. A key share the client sent
   for one of the groups is used as it is; otherwise a HelloRetryRequest asks
   for one.
-- It speaks TLS 1.3 alone and signs with ECDSA P-256 (`sign.patlang`); a key
-  that is RSA is refused at the handshake until RSA-PSS signing is in. There
-  are no session tickets, no resumption, no 0-RTT and no client
-  certificates.
+- It speaks TLS 1.3 alone and signs with its key (`sign.patlang`): ECDSA
+  P-256 for a P-256 key, RSA-PSS (rsa_pss_rsae_sha256) for an RSA one. A
+  client that does not take that scheme is refused. There are no session
+  tickets, no resumption, no 0-RTT and no client certificates.
 - A handshake between this client and this server takes about 2 seconds,
   compiled; the server's own part is mostly its signature.
 
@@ -122,6 +122,14 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
   `ecdh.patlang`'s ladder. Signing passes the constant-time check, whether a
   candidate nonce is in range and r and s being its declared reveals. A
   signature costs about a second, compiled, nearly all of it the ladder.
+  With an RSA key it signs with RSA-PSS, SHA-256 and a 32-byte salt
+  (`tls_rsa_pss_sign(key, msg)`, RFC 8017 8.1.1): m^d modulo n is a square
+  and a multiply for each bit of d, the bit choosing the product by
+  arithmetic, so it passes the constant-time check too, the signature its
+  declared reveal. It works modulo n rather than by the Chinese remainder
+  theorem, whose moduli, the primes, would be secret, and a modint's
+  modulus is public (spec 1.14). A 2048-bit signature costs about 1.2
+  seconds compiled, a 3072-bit one about 4.6.
 - `keys.patlang`: a server's credentials from PEM (lists of bytes).
   `tls_server_credentials(chain_pem, key_pem)` gives
   `["ok", [chain, key, leaf]]`, or `["err", "key", why]` when there is no
@@ -153,7 +161,7 @@ From the repository root:
 self_hosting/build/v2_interp.exe packages/tls/spec/run_spec.patlang
 ```
 
-The constant-time check runs over the key schedule and ECDSA signing as the
-`ct_kdf` and `ct_ecdsa_sign` fixtures of the values-and-memory suite, and
-over the AEADs as the aead package's `ct_aead` and `ct_aes_gcm`. The design
+The constant-time check runs over the key schedule, ECDSA signing and
+RSA-PSS signing as the `ct_kdf`, `ct_ecdsa_sign` and `ct_rsa_pss_sign`
+fixtures of the values-and-memory suite, and over the AEADs as the aead package's `ct_aead` and `ct_aes_gcm`. The design
 is in `docs/plans/http-tls.md`.

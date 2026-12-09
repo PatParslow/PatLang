@@ -1,6 +1,7 @@
-# ECDSA signing (FIPS 186-4 6.4) on P-256 with SHA-256, for a TLS 1.3
-# server's CertificateVerify, its nonce k derived from the key and the hash
-# (RFC 6979 section 3.2) so that signing needs no random source.
+# Signing for a TLS 1.3 server's CertificateVerify: ECDSA (FIPS 186-4 6.4)
+# on P-256 with SHA-256, its nonce k derived from the key and the hash (RFC
+# 6979 section 3.2) so that signing needs no random source; and RSA-PSS
+# (below).
 #
 #   tls_ecdsa_sign(d, msg)        -> [r, s], integers: the signature of msg
 #                                    (bytes) under the 32-byte private key d
@@ -163,5 +164,102 @@ make a function called tls_ecdsa_sign takes d, msg returns sig
     let skip = skip + 1
   end
   ensure list_len(sig) == 2
+  return sig
+end
+
+# ---- RSA-PSS ----
+#
+#   tls_rsa_pss_sign(key, msg)              -> the RSA-PSS signature of msg
+#                                              (bytes, as long as n's), a
+#                                              keys.patlang RSA key, the
+#                                              salt 32 random bytes
+#   tls_rsa_pss_sign_salted(key, msg, salt) -> the same with a given salt
+#   tls_rsa_pss_sign_d(n, d, msg, salt)     -> the same under n and d's
+#                                              bytes, ints or modints
+#
+# rsa_pss_rsae_sha256 (RFC 8446 4.2.3): SHA-256, MGF1 with SHA-256, a
+# 32-byte salt, RFC 8017 8.1.1 and 9.1.1. m^d modulo n is a square and a
+# multiply for each of d's bits, the bit (a modint 0 or 1) choosing the
+# product by arithmetic: r + (r x - r) bit. The modulus is n, which is
+# public. The Chinese remainder theorem would take a quarter of the time,
+# but its moduli are the primes p and q, which are secret, and a modint's
+# time is promised to depend on nothing but its modulus (spec 1.14), so
+# the primes' values would be outside what the constant-time check follows.
+# The one value revealed is the signature.
+
+# m^d modulo n, a modint: m an int below n, d big-endian bytes, ints or
+# modints modulo 256.
+make a function called tls_rsa_power takes n, d, m returns s
+  require (n >= 3) and (list_len(d) >= 1)
+  let field = mod_make(0, n)
+  let byte = mod_make(0, 256)
+  let x = mod_make(m, n)
+  let s = mod_make(1, n)
+  let bits = 8 * list_len(d)
+  let i = 0
+  while i < bits do
+    let b = mod_make(d[(i - i % 8) / 8], byte)
+    let bit = mod_make((b shr (7 - i % 8)) band 1, field)
+    let s = s * s
+    let s = s + (s * x - s) * bit
+    let i = i + 1
+  end
+  ensure type_of(s) == "modint"
+  return s
+end
+
+# EMSA-PSS-ENCODE (RFC 8017 9.1.1) with SHA-256 and MGF1: em_bits bits in
+# (em_bits + 7) / 8 bytes, public.
+make a function called tls_pss_encode takes msg, salt, em_bits returns em
+  require (type_of(msg) == "list") and (list_len(salt) == 32)
+  let em_len = (em_bits + 7 - (em_bits + 7) % 8) / 8
+  require em_len >= 32 + 32 + 2
+  let h = tls_public_digest("sha256", [0, 0, 0, 0, 0, 0, 0, 0] + tls_public_digest("sha256", msg) + salt)
+  let db_len = em_len - 32 - 1
+  let mask = tls_mgf1("sha256", h, db_len)
+  let masked = []
+  let i = 0
+  while i < db_len - 32 - 1 do
+    let masked = list_push(masked, mask[i])
+    let i = i + 1
+  end
+  let masked = list_push(masked, mask[i] bxor 1)
+  let i = i + 1
+  while i < db_len do
+    let masked = list_push(masked, mask[i] bxor salt[i - (db_len - 32)])
+    let i = i + 1
+  end
+  # the leftmost 8 * em_len - em_bits bits are zero
+  let masked = list_set(masked, 0, masked[0] band (255 shr (8 * em_len - em_bits)))
+  let em = list_push(masked + h, 188)
+  ensure list_len(em) == em_len
+  return em
+end
+
+make a function called tls_rsa_pss_sign_d takes n, d, msg, salt returns sig
+  require (type_of(msg) == "list") and (list_len(salt) == 32)
+  let k = tls_byte_len(n)
+  require list_len(d) == k
+  let em = tls_pss_encode(msg, salt, tls_bit_len(tls_int_bytes(n, k)) - 1)
+  let s = mod_reveal(tls_rsa_power(n, d, tls_bytes_int(em)))
+  let sig = tls_int_bytes(s, k)
+  ensure list_len(sig) == k
+  return sig
+end
+
+# A keys.patlang RSA key: ["rsa", n, e, d, p, q, dp, dq, qinv]. d is taken
+# as n's length of bytes; like reading the key, that is not constant time.
+make a function called tls_rsa_pss_sign_salted takes key, msg, salt returns sig
+  require (key[0] == "rsa") and (list_len(salt) == 32)
+  let n = key[1]
+  let sig = tls_rsa_pss_sign_d(n, tls_int_bytes(key[3], tls_byte_len(n)), msg, salt)
+  ensure type_of(sig) == "list"
+  return sig
+end
+
+make a function called tls_rsa_pss_sign takes key, msg returns sig
+  require key[0] == "rsa"
+  let sig = tls_rsa_pss_sign_salted(key, msg, random_bytes(32))
+  ensure type_of(sig) == "list"
   return sig
 end

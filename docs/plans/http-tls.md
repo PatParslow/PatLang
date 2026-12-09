@@ -87,9 +87,17 @@ Already there to reuse:
   (OpenSSL), in about 2 s compiled. Writing it showed the client's records in
   the clear all said version 0x0301, which RFC 8446 5.1 allows only for a
   ClientHello; the server's say 0x0303, and OpenSSL refused the server's
-  until they did. Still to come: RSA-PSS signing (RSA keys are refused at
-  the handshake), a browser checked by hand, and k times the generator from
-  a fixed table to cut the signature's cost.
+  until they did. With an RSA key the server signs with RSA-PSS
+  (rsa_pss_rsae_sha256): a square and a multiply for each bit of d modulo n,
+  passing `--constant-time` (`ct_rsa_pss_sign`); with a given salt its
+  signatures are the oracle's, byte for byte, and with random salts
+  cryptography verifies them. It does not use the Chinese remainder
+  theorem: its moduli would be the secret primes, and a modint's modulus is
+  public (spec 1.14). A 2048-bit signature costs about 1.2 s compiled (a
+  third of it moving each bit of d into the modulus, which `mod_make` does
+  in about the time of two multiplications), a 3072-bit one about 4.6 s.
+  Still to come: a browser checked by hand, and k times the generator from
+  a fixed table to cut the ECDSA signature's cost.
 - Stage 5, the crawler, is done (2026-11-29). `self_hosting/examples/webcrawler.patlang`
   is a v2 program on `lib/crawl.patlang` (links outside comments and scripts,
   resolved, without fragments or dot segments; titles; text), `http_client` and

@@ -17,8 +17,10 @@
 #
 # It takes TLS 1.3 alone. A key share the client sent for one of its groups
 # is taken as it is; otherwise a HelloRetryRequest asks for the first of its
-# groups the client supports. It signs its CertificateVerify with ECDSA P-256
-# and SHA-256 (sign.patlang), and refuses a client that does not take that.
+# groups the client supports. It signs its CertificateVerify with its key
+# (sign.patlang): ECDSA P-256 with SHA-256 for a P-256 key, RSA-PSS with
+# SHA-256 for an RSA one (rsa_pss_rsae_sha256), and refuses a client that
+# does not take that scheme.
 # No session tickets, no resumption, no 0-RTT, no client certificates.
 
 make a function called tls13_server_new takes io, creds returns c
@@ -203,10 +205,15 @@ make a function called tls_sv_choose takes c, ch returns r
     return ["err", 40, "no cipher suite in common"]
   end
   let schemes = tls_sv_u16s(tls_sv_ext(exts, 13)[1], 0, 2)
-  if c.key[0] != "p256" then
-    return ["err", 40, "the server's key is RSA, which it cannot sign with yet"]
+  # ecdsa_secp256r1_sha256 for a P-256 key, rsa_pss_rsae_sha256 for an RSA one
+  let scheme = 1027
+  if c.key[0] == "rsa" then
+    let scheme = 2052
   end
-  if not contains_item(schemes, 1027) then
+  if not contains_item(schemes, scheme) then
+    if scheme == 2052 then
+      return ["err", 40, "the client does not take an RSA-PSS signature"]
+    end
     return ["err", 40, "the client does not take an ECDSA P-256 signature"]
   end
   let shares = tls_sv_shares(tls_sv_ext(exts, 51)[1])
@@ -215,7 +222,7 @@ make a function called tls_sv_choose takes c, ch returns r
     let k = 0
     while k < list_len(shares) do
       if shares[k][0] == c.groups[i] then
-        return ["ok", suite, 1027, c.groups[i], shares[k][1]]
+        return ["ok", suite, scheme, c.groups[i], shares[k][1]]
       end
       let k = k + 1
     end
@@ -225,7 +232,7 @@ make a function called tls_sv_choose takes c, ch returns r
   let i = 0
   while i < list_len(c.groups) do
     if contains_item(supported, c.groups[i]) then
-      return ["retry", suite, 1027, c.groups[i]]
+      return ["retry", suite, scheme, c.groups[i]]
     end
     let i = i + 1
   end
@@ -267,10 +274,17 @@ make a function called tls_sv_certificate_verify takes c returns msg
     let i = i + 1
   end
   let content = content + tls_text_bytes("TLS 1.3, server CertificateVerify") + [0] + tls_reveal_bytes(tls_transcript_hash(c))
-  let rs = tls_ecdsa_sign(c.key[1], content)
-  let ints = tls_sv_der_int(rs[0]) + tls_sv_der_int(rs[1])
-  let sig = [48, list_len(ints)] + ints
-  let body = tls_u16(1027) + tls_u16(list_len(sig)) + sig
+  let scheme = 2052
+  let sig = []
+  if c.key[0] == "rsa" then
+    let sig = tls_rsa_pss_sign(c.key, content)
+  else
+    let scheme = 1027
+    let rs = tls_ecdsa_sign(c.key[1], content)
+    let ints = tls_sv_der_int(rs[0]) + tls_sv_der_int(rs[1])
+    let sig = [48, list_len(ints)] + ints
+  end
+  let body = tls_u16(scheme) + tls_u16(list_len(sig)) + sig
   let msg = [15] + tls_u24(list_len(body)) + body
   ensure list_len(msg) == 4 + list_len(body)
   return msg
