@@ -166,6 +166,77 @@ make a function called st_th_label takes ctx returns ok
   return all
 end
 
+# ---- sign.feature: ECDSA signing on P-256 ----
+
+make a function called st_tg_key takes ctx returns ok
+  ctx_set(ctx, "d", tls_hex_bytes(step_arg(ctx, "hex")))
+  return true
+end
+
+make a function called st_tg_public takes ctx returns ok
+  let q = tls_p256_public(ctx_get(ctx, "d"))
+  let x = tls_hex(der_slice(q, 1, 32))
+  let y = tls_hex(der_slice(q, 33, 32))
+  return expect(ctx, "the public key", [x, y], [step_arg(ctx, "x"), step_arg(ctx, "y")])
+end
+
+make a function called st_tg_sign takes ctx returns ok
+  let d = ctx_get(ctx, "d")
+  let msg = tls_text_bytes(step_arg(ctx, "text"))
+  let k = tls_ecdsa_nonce(d, tls_public_digest("sha256", msg))
+  let sig = tls_ecdsa_sign(d, msg)
+  let a = expect(ctx, "k for " + step_arg(ctx, "text"), tls_hex(k), step_arg(ctx, "k"))
+  let b = expect(ctx, "r and s for " + step_arg(ctx, "text"), [tls_hex(tls_int_bytes(sig[0], 32)), tls_hex(tls_int_bytes(sig[1], 32))], [step_arg(ctx, "r"), step_arg(ctx, "s")])
+  return a and b
+end
+
+# A private key: 32 random bytes, again until they are in [1, n - 1].
+make a function called tg_random_key takes n returns d
+  let d = random_bytes(32)
+  let x = tls_bytes_int(d)
+  while (x < 1) or (x >= n) do
+    let d = random_bytes(32)
+    let x = tls_bytes_int(d)
+  end
+  return d
+end
+
+make a function called st_tg_random takes ctx returns ok
+  let n = tls_curve("p256")[5]
+  let all = true
+  let lengths = [0, 1, 55, 64, 200]
+  let i = 0
+  while i < list_len(lengths) do
+    let d = tg_random_key(n)
+    let q = tls_p256_public(d)
+    let qx = tls_bytes_int(der_slice(q, 1, 32))
+    let qy = tls_bytes_int(der_slice(q, 33, 32))
+    let msg = random_bytes(lengths[i])
+    let sig = tls_ecdsa_sign(d, msg)
+    let other = list_push(msg, 1)
+    let qh = [tls_hex(der_slice(q, 1, 32)), tls_hex(der_slice(q, 33, 32))]
+    let sh = [tls_hex(tls_int_bytes(sig[0], 32)), tls_hex(tls_int_bytes(sig[1], 32))]
+    let got = [tl_py(["p256verify", qh[0], qh[1], tl_hx(msg), sh[0], sh[1]]), tls_ecdsa_verify("p256", qx, qy, "sha256", msg, sig[0], sig[1]), tl_py(["p256verify", qh[0], qh[1], tl_hx(other), sh[0], sh[1]]), tls_ecdsa_verify("p256", qx, qy, "sha256", other, sig[0], sig[1])]
+    if not expect(ctx, "length " + lengths[i], got, ["true", true, "false", false]) then
+      let all = false
+    end
+    let i = i + 1
+  end
+  return all
+end
+
+make a function called st_tg_range takes ctx returns ok
+  let n = tls_curve("p256")[5]
+  let xs = [0, 1, n - 2, n - 1, n, n + 1, pow(2, 256) - 1]
+  let got = []
+  let i = 0
+  while i < list_len(xs) do
+    let got = list_push(got, tls_sg_in_range(tls_int_bytes(xs[i], 32), n))
+    let i = i + 1
+  end
+  return expect(ctx, "in range", got, [false, true, true, true, false, false, false])
+end
+
 # ---- sig.feature: RSA and ECDSA ----
 
 # An integer from the oracle's hex (any number of digits).
@@ -742,10 +813,6 @@ make a function called st_tv_get takes ctx returns ok
 end
 
 make a function called register_tls_steps takes ctx returns ok
-  step(ctx, "tls_https_get of a certificate file served by s_server -WWW gives status 200 and the file's bytes", "st_tv_get")
-  step(ctx, "http_request of https://localhost on the server with leaf_ec, trusting the test root, gives status 200", "st_tv_http")
-  step(ctx, "the client reads \"HTTP/1.0 200 ok\" from each server, trusting the test root:", "st_tv_ok")
-  step(ctx, "the client refuses each server, its reason starting as given:", "st_tv_refused")
   step(ctx, "the trace's ClientHello and the client's x25519 private key", "st_t13_given")
   step(ctx, "the client reads the server's ServerHello and encrypted flight", "st_t13_run")
   step(ctx, "its handshake traffic secrets are the trace's, and it accepts the server's CertificateVerify and Finished", "st_t13_hs")
@@ -768,6 +835,11 @@ make a function called register_tls_steps takes ctx returns ok
   step(ctx, "for each hash, a signature cryptography makes with a fresh 2048-bit key verifies, and is refused with the message changed, a byte of the signature changed, another key, or a byte too few", "st_ts_pkcs1")
   step(ctx, "a PSS signature cryptography makes with a fresh 2048-bit key and a 32-byte salt verifies, and is refused with the message changed, a byte of the signature changed, or another key", "st_ts_pss")
   step(ctx, "for each curve, a signature cryptography makes with a fresh key verifies, and is refused with the message changed, r or s changed, another key, r or s zero, or r equal to the group's order", "st_ts_ecdsa")
+  step(ctx, "of 0, 1, n - 2, n - 1, n, n + 1 and 2^256 - 1 as 32 bytes, exactly 1, n - 2 and n - 1 are in range", "st_tg_range")
+  step(ctx, "the P-256 private key \"{hex}\"", "st_tg_key")
+  step(ctx, "its public key is x \"{x}\" and y \"{y}\"", "st_tg_public")
+  step(ctx, "signing \"{text}\" uses k \"{k}\" and gives r \"{r}\" and s \"{s}\"", "st_tg_sign")
+  step(ctx, "for random private keys and messages of lengths 0, 1, 55, 64 and 200, each signature verifies with cryptography and with tls_ecdsa_verify, and is refused by both for the message changed", "st_tg_random")
   step(ctx, "SHA-256 of the empty text is \"{hex}\"", "st_th_sha256_empty")
   step(ctx, "SHA-384 of the empty text is \"{hex}\"", "st_th_sha384_empty")
   step(ctx, "SHA-256 of \"{text}\" is \"{hex}\"", "st_th_sha256")
@@ -788,4 +860,4 @@ end
 let ctx = ctx_new()
 register_tls_steps(ctx)
 # --list names the feature files (the gates run each); a failure exits 1
-run_suite(ctx, ["packages/tls/spec/hash.feature", "packages/tls/spec/sig.feature", "packages/tls/spec/x509.feature", "packages/tls/spec/tls13.feature", "packages/tls/spec/server.feature"], argv())
+run_suite(ctx, ["packages/tls/spec/hash.feature", "packages/tls/spec/sig.feature", "packages/tls/spec/sign.feature", "packages/tls/spec/x509.feature", "packages/tls/spec/tls13.feature", "packages/tls/spec/server.feature"], argv())

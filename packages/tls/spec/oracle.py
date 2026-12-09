@@ -3,6 +3,7 @@
     py -3 -I oracle.py rsasign pkcs1|pss HASH BITS MSG  -> n e signature (hex), a fresh key
     py -3 -I oracle.py ecsign p256|p384 MSG            -> x y r s (hex), a fresh key
     py -3 -I oracle.py ecpub p256|p384 D               -> x y (hex) of the private key D
+    py -3 -I oracle.py p256verify QX QY MSG R S        -> true or false: ECDSA P-256 with SHA-256
     py -3 -I oracle.py p256dh D PEER                   -> the shared x (hex), private key D, peer share PEER
     py -3 -I oracle.py hash ALG DATA                   (sha256 or sha384) -> digest hex
     py -3 -I oracle.py hkdf ALG IKM SALT INFO LENGTH                -> output key hex
@@ -19,7 +20,8 @@ import sys
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 
 
@@ -55,6 +57,14 @@ def main(argv):
         curve = {"p256": ec.SECP256R1(), "p384": ec.SECP384R1()}[argv[2]]
         pn = ec.derive_private_key(int(argv[3], 16), curve).public_key().public_numbers()
         print(format(pn.x, "x"), format(pn.y, "x"))
+    elif op == "p256verify":
+        # whether (r, s) signs MSG under the public key (QX, QY), all hex
+        pub = ec.EllipticCurvePublicNumbers(int(argv[2], 16), int(argv[3], 16), ec.SECP256R1()).public_key()
+        try:
+            pub.verify(encode_dss_signature(int(argv[5], 16), int(argv[6], 16)), h(argv[4]), ec.ECDSA(hashes.SHA256()))
+            print("true")
+        except InvalidSignature:
+            print("false")
     elif op == "p256dh":
         # the shared x (hex) of private key D with the peer's share (04 || x || y, hex)
         key = ec.derive_private_key(int(argv[2], 16), ec.SECP256R1())

@@ -72,6 +72,13 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
 - `sig.patlang`: the signature checks, on public data: RSA PKCS#1 v1.5,
   RSA-PSS, and ECDSA on P-256 and P-384 (`tls_rsa_pkcs1_verify`,
   `tls_rsa_pss_verify`, `tls_ecdsa_verify`).
+- `sign.patlang`: ECDSA signing on P-256 with SHA-256, for a server's
+  CertificateVerify: `tls_ecdsa_sign(d, msg)` gives `[r, s]` under the
+  32-byte private key `d`. Its nonce is RFC 6979's, derived from the key and
+  the hash, so signing needs no random source; k times the generator is
+  `ecdh.patlang`'s ladder. Signing passes the constant-time check, whether a
+  candidate nonce is in range and r and s being its declared reveals. A
+  signature costs about a second, compiled, nearly all of it the ladder.
 - `x509.patlang`: X.509 certificates (RFC 5280). `x509_parse(der)` reads one,
   and `x509_check_chain(leaf, inters, roots, host, now)` checks a chain from
   the server's leaf through its intermediates to a trusted root, matching the
@@ -82,7 +89,7 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
 ## Tests
 
 `spec/` holds a feature file for each part: `hash.feature`, `sig.feature`,
-`x509.feature`, `tls13.feature` (RFC 8448's handshake traces, replayed
+`sign.feature` (RFC 6979's vectors), `x509.feature`, `tls13.feature` (RFC 8448's handshake traces, replayed
 through a scripted io) and
 `server.feature`, where a Linux build of `spec/live_client.patlang` makes the
 handshake with OpenSSL's `s_server` on this machine's loopback, under WSL.
@@ -92,6 +99,7 @@ From the repository root:
 self_hosting/build/v2_interp.exe packages/tls/spec/run_spec.patlang
 ```
 
-The constant-time check runs over the key schedule as the `ct_kdf` fixture of
-the values-and-memory suite, and over the AEADs as the aead package's
-`ct_aead` and `ct_aes_gcm`. The design is in `docs/plans/http-tls.md`.
+The constant-time check runs over the key schedule and ECDSA signing as the
+`ct_kdf` and `ct_ecdsa_sign` fixtures of the values-and-memory suite, and
+over the AEADs as the aead package's `ct_aead` and `ct_aes_gcm`. The design
+is in `docs/plans/http-tls.md`.

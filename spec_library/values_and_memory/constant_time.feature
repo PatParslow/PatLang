@@ -41,6 +41,11 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     When the constant-time check reads it
     Then it lists the public key, the peer's point being on the curve, and the result not being infinity as declared reveals, reports nothing, and exits 0
 
+  Scenario: ECDSA signing on P-256 has no value-dependent step but its declared reveals
+    Given the tls package's ECDSA signing, RFC 6979's nonce and k times the generator, under a secret key
+    When the constant-time check reads it
+    Then it lists whether a candidate k is in range, the message's hash, and r and s as declared reveals, reports nothing, and exits 0
+
   Scenario: the TLS 1.3 key schedule has no value-dependent step
     Given HKDF-Extract, Derive-Secret and HKDF-Expand-Label from the tls package, with SHA-256 and SHA-384, on a secret shared secret
     When the constant-time check reads it
