@@ -290,6 +290,15 @@ finished.
   starts the Linux build, `self_hosting/build/v2_interp_linux` (the unit
   `interpreter_linux`), since a Windows interpreter started through WSL's
   interop listens on a loopback the Linux program cannot reach.
+- **When WSL itself cannot run a program**, `v2_linux_run` (which
+  `run_compiled_linux` goes through) gives one line, "WSL could not run the
+  program: " and WSL's own message, which wsl.exe writes in UTF-16, read as
+  text. The gates count the failed units whose logs say so and print one line
+  saying to check the free space on C:, then rerun with `--failed`. On
+  2026-12-09 C: ran short of space and WSL timed out starting
+  (`HCS_E_CONNECTION_TIMEOUT`): all 164 `part1_linux` units failed, each
+  scenario's log holding the message with a space between its characters.
+  `wsl_failure_selftest.patlang` checks it.
 - **`showcase`, `showcase_linux` and `showcase_compare`** run the showcase
   programs (docs/plans/showcase-programs.md): `run_demos.patlang --dir showcase`
   runs each interpreted and compiled (or, with `--linux`, as a Linux build) against
