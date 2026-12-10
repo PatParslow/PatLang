@@ -1174,7 +1174,9 @@ where the time taken can depend on a modint's residue (1.14):
   listed, one line for each function that calls it with a secret
   (`declared: tag_matches reveals a residue through mod_reveal`), and is not counted: a
   program whose only places are declared ones passes, and the check ends
-  `no value-dependent branch or access, and N declared reveals`. Its result is public.
+  `no value-dependent branch or access, and N declared reveals`. Its result is public. The
+  declared lines come after any places, sorted by their bytes, so a program's list of them
+  depends only on which reveals there are, not on the order the check reached them.
 - Each place is one line naming the function and what it does with the secret. With none it
   prints `v2: no value-dependent branch or access` and exits 0; with any it exits 1. While it
   runs, `self_hosting/build/v2_constant_time.NAME.progress`, for the source file NAME, says

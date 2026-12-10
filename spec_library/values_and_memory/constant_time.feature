@@ -36,6 +36,11 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     When the constant-time check reads it
     Then it lists the reveal as declared by tag_matches, reports nothing, and exits 0
 
+  Scenario: places come first as reached, and declared reveals after them, sorted
+    Given a program in which zeta reveals a residue, then a branch decides on a secret, then alpha reveals one
+    When the constant-time check reads it
+    Then it prints the branch, then alpha's reveal, then zeta's, and exits 1
+
   Scenario: ChaCha20-Poly1305 seals and opens with no value-dependent step but its declared verdict
     Given AEAD_CHACHA20_POLY1305 from the aead package sealing and opening a text under a secret key
     When the constant-time check reads it
