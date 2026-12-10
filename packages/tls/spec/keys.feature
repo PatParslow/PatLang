@@ -12,6 +12,9 @@ Feature: tls package: a server's private key and certificate chain, read from PE
     Then leaf_ec.key reads as a P-256 key matching leaf_ec, as PKCS#8 and as SEC1
     And leaf_rsa.key reads as an RSA key matching leaf_rsa, as PKCS#8 and as PKCS#1
 
+  Scenario: an RSA key holds its secret parts as bytes, each as long as its modulus
+    Then leaf_rsa.key and a new 3072-bit key read with d as long as n, p, dp and qinv as long as p, and q and dq as long as q, each as big-endian bytes, and the primes' lengths in bits, as cryptography reads them
+
   Scenario: a chain reads as its certificates, leaf first
     Then leaf_ec.pem followed by chain_ec.pem reads as leaf_ec.der then inter.der
 

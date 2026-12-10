@@ -13,6 +13,9 @@
     py -3 -I oracle.py psssign KEYFILE MSG SALT        -> the RSA-PSS signature (hex) of MSG with
       SHA-256 and the salt SALT, under the PEM key KEYFILE: RFC 8017 9.1.1's
       encoding written out here, raised to d with Python's pow
+    py -3 -I oracle.py rsaparts KEYFILE                -> the PEM RSA key's d, p, q, dp, dq and
+      qinv (hex, big-endian: d as long as n, p, dp and qinv as long as p, q
+      and dq as long as q), then p's and q's lengths in bits
     py -3 -I oracle.py pssverify KEYFILE MSG SIG       -> true or false: cryptography's RSA-PSS
       check (SHA-256, MGF1, a 32-byte salt) under the PEM key KEYFILE's public key
     py -3 -I oracle.py p256dh D PEER                   -> the shared x (hex), private key D, peer share PEER
@@ -136,6 +139,15 @@ def main(argv):
         em = bytes(masked) + hh + bytes([0xBC])
         k = (n.bit_length() + 7) // 8
         print(pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big").hex())
+    elif op == "rsaparts":
+        from cryptography.hazmat.primitives import serialization
+        with open(argv[2], "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), None)
+        pr = key.private_numbers()
+        n = pr.public_numbers.n
+        nl, pl, ql = (n.bit_length() + 7) // 8, (pr.p.bit_length() + 7) // 8, (pr.q.bit_length() + 7) // 8
+        parts = [(pr.d, nl), (pr.p, pl), (pr.q, ql), (pr.dmp1, pl), (pr.dmq1, ql), (pr.iqmp, pl)]
+        print(" ".join(x.to_bytes(l, "big").hex() for x, l in parts), pr.p.bit_length(), pr.q.bit_length())
     elif op == "pssverify":
         from cryptography.hazmat.primitives import serialization
         with open(argv[2], "rb") as f:

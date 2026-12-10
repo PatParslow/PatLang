@@ -764,6 +764,17 @@ byte into a field or a field element's low byte out of it.
   `pow(m, e)` for a modint `e` is `m` to the power of e's residue, whatever e's modulus, so
   a secret exponent stays a modint (`pow(m, mod_make(0, q))` is 1 modulo n). A modint
   exponent with a base that is not a modint stops the program at pow's `require`.
+- `mod_make_secret(x, p, bits)` gives `x`, an integer or a modint, reduced modulo a secret
+  modulus: the residue of the modint `p`, which must be odd with exactly `bits` bits (its bit
+  `bits - 1` set and none above it); any other stops the program, saying the modulus is not
+  odd with exactly that many bits. Modints made from it, by its arithmetic or by
+  `mod_make(y, m)` with `m` one of them, have its modulus. A second `mod_make_secret`, even
+  from the same residue, makes another modulus, and a secret modulus is never the public one
+  of the same value: mixing any two of these stops the program, as two moduli do. `==`
+  between them is false. `mod_modulus` of such a modint, and printing it, stop the program,
+  naming the modint class; `mod_value` and `mod_reveal` give its residue as for any modint.
+  (The Chinese remainder theorem for RSA, whose moduli are the secret primes, is what it is
+  for: `packages/tls/sign.patlang`.)
 - Two modints are equal when their moduli and their residues are; an integer equals a modint
   when it reduces to it. `<` and its relatives, and `%`, stop the program.
 - When n is 2^k, for k from 1 to 64, a modint is a k-bit word: `band`, `bor` and `bxor` act on
@@ -771,9 +782,13 @@ byte into a field or a field element's low byte out of it.
   bits, `shl` and `shr` shift by an `int` count from 0 to k, the bits shifted out lost and zeros
   shifted in, and `rotl(m, s)` and `rotr(m, s)` rotate by `s` from 0 to k. For any other n
   these stop the program.
-- **Time.** A modint's residue is secret, and its modulus is not. `+`, `-`, `*`, `/`, unary
-  `-`, `==`, `!=`, the bit operators, `rotl` and `rotr` on modints of modulus n take time that
-  depends on n alone, never on the residues, and the inverse behind `/` is found in a number of
+- **Time.** A modint's residue is secret, and its modulus is public unless it was made by
+  `mod_make_secret`, when only its length is: the time of everything below that depends on n
+  then depends on `bits` alone, and `mod_make_secret` itself takes time that depends on
+  `bits` and on p's modulus, whether p's residue is odd with that length being the one fact
+  that leaves the class (the constant-time check lists it as declared by the caller). `+`,
+  `-`, `*`, `/`, unary `-`, `==`, `!=`, the bit operators, `rotl` and `rotr` on modints of
+  modulus n take time that depends on n alone, never on the residues, and the inverse behind `/` is found in a number of
   steps fixed by n. `pow(m, k)` takes time that depends on n, on the sign of k and on the size
   of its representation (64 bits for an `int`, its number of limbs for a `bigint`), never on
   its bits; for a modint `k`, on n and k's modulus alone. `mod_make` of a modint takes time that depends on the two moduli alone. An

@@ -16,6 +16,26 @@ Feature: integers modulo n (spec 1.14)
     When it is evaluated
     Then the program stops at that call, naming pow's require clause
 
+  Scenario: a modint modulo a secret modulus has the arithmetic of residues
+    Given secret moduli of 127 and 521 bits, made with mod_make_secret from modints modulo 2^128, 2^576 and an odd number
+    When a program prints the residues of their sums, differences, products, quotients, powers and negations, alone and with integers, compares them, and remakes them modulo public moduli and back
+    Then each residue is the one the public modulus of that value gives
+
+  Scenario: a secret modulus is neither given nor printed
+    Given a modint modulo a secret modulus
+    When a program asks for its modulus, and prints it
+    Then each program stops at that call, naming the modint class
+
+  Scenario: a secret modulus mixes only with modints made from it
+    Given two modints, each modulo a secret modulus
+    When one is added to a modint of a second secret modulus made from the same residue, and to one of the public modulus of that value
+    Then each program stops at the sum, naming the modint class
+
+  Scenario: a secret modulus is odd and as long as declared
+    Given mod_make_secret of an even residue, and of a 127-bit residue declared as 128 bits
+    When each is called
+    Then each program stops, saying the modulus is not odd with exactly the declared number of bits
+
   Scenario: a modint modulo 2^k is a k-bit word
     Given modints modulo 2^8, 2^32, 2^62 and 2^64
     When a program prints their band, bor, bxor, bnot, shl, shr, rotl and rotr

@@ -123,13 +123,18 @@ The AEADs, ChaCha20-Poly1305 and AES-128-GCM, are the aead package's
   candidate nonce is in range and r and s being its declared reveals. A
   signature costs about a second, compiled, nearly all of it the ladder.
   With an RSA key it signs with RSA-PSS, SHA-256 and a 32-byte salt
-  (`tls_rsa_pss_sign(key, msg)`, RFC 8017 8.1.1): m^d modulo n is `pow`
-  with d as a modint, whose ladder takes the same steps for every d of its
-  length, so it passes the constant-time check too, the signature its
-  declared reveal. It works modulo n rather than by the Chinese remainder
-  theorem, whose moduli, the primes, would be secret, and a modint's
-  modulus is public (spec 1.14). A 2048-bit signature costs about 0.5
-  seconds compiled, a 3072-bit one about 1.5.
+  (`tls_rsa_pss_sign(key, msg)`, RFC 8017 8.1.1). m^d modulo n is found by
+  the Chinese remainder theorem: powers modulo the primes, which are secret
+  moduli (`mod_make_secret`, spec 1.14), with dp and dq as modint
+  exponents, whose ladders take the same steps for every exponent of their
+  length. s^e is checked to be m modulo n before the signature leaves the
+  class, since a fault in one power would give n's factors away; on a fault
+  m^d is found modulo n with d. It passes the constant-time check, its
+  declared reveals the primes' declared lengths, the fault check's verdict
+  and the signature. A 2048-bit signature costs about 0.25 seconds
+  compiled, a 3072-bit one about 0.6. The key's secret parts are read from
+  PEM once, when the program starts, which is not constant time, and are
+  held as bytes, so signing does no integer arithmetic on them.
 - `keys.patlang`: a server's credentials from PEM (lists of bytes).
   `tls_server_credentials(chain_pem, key_pem)` gives
   `["ok", [chain, key, leaf]]`, or `["err", "key", why]` when there is no

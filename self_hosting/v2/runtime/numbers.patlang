@@ -578,14 +578,43 @@ make a function called rt_mod_word takes m, off returns w
   return w
 end
 
-# A header word of a modint's block, before or after it is wrapped: it
-# depends on n alone, so it is public.
+# A header word of a modint's block, before or after it is wrapped: the
+# limb count, the kind and the bit count, public for any modulus, and the
+# value at 16 (n, or for a secret modulus a value naming it).
 make a function called rt_mod_header takes block, off returns w
-  require (block != 0) and ((off == 16) or (off == 24) or (off == 32) or (off == 40) or (off == 48) or (off == 56))
+  require (block != 0) and ((off == 16) or (off == 24) or (off == 32) or (off == 40) or (off == 48))
   let w = mem_load(block, off)
   ct_public(w)
   ensure value_class(w) == 2
   return w
+end
+
+# -1/n modulo 2^32, at 56 in a modint's block. It comes from n's lowest limb,
+# secret for a secret modulus, so it is read as the block holds it, never
+# marked public (the constant-time check takes a ct_public anywhere in a
+# function to hold throughout it), and arithmetic uses it only through the
+# word primitives.
+make a function called rt_mod_n0 takes block returns w
+  require block != 0
+  let w = mem_load(block, 56)
+  ensure value_class(w) == 2
+  return w
+end
+
+# Whether m's modulus is secret (mod_make_secret): its block holds, at 16, a
+# value naming the modulus in place of the modulus, which is no integer. A
+# modint held as a word has the public modulus 2^k.
+make a function called rt_mod_secret takes m returns yes
+  require value_class(m) == 15
+  if rt_mod_is_word(m) then
+    let yes = false
+    ensure value_class(yes) == 1
+    return yes
+  end
+  let c = word_and(rt_mod_word(m, 16), rt_mask32())
+  let yes = (c != 2) and (c != 4)
+  ensure value_class(yes) == 1
+  return yes
 end
 
 # Whether two modints have one modulus: at once when their modulus slots hold
@@ -613,6 +642,10 @@ make a function called rt_mod_same_modulus takes a, b returns same
   end
   if (rt_mod_word(a, 16) == rt_mod_word(b, 16)) and (rt_mod_word(a, 24) == rt_mod_word(b, 24)) then
     let same = true
+  elif rt_mod_secret(a) or rt_mod_secret(b) then
+    # a secret modulus is the one its value at 16 names: never compared by
+    # its limbs, which are secret
+    let same = false
   elif (rt_mod_word(a, 32) != rt_mod_word(b, 32)) or (rt_mod_word(a, 40) != rt_mod_word(b, 40)) or (rt_mod_word(a, 48) != rt_mod_word(b, 48)) then
     let same = false
   else
@@ -657,6 +690,9 @@ make a function called mod_modulus takes m returns n
     let n = rt_modw_modulus(rt_modw_bits(m))
     ensure rt_is_integer(n) and (n >= 2)
     return n
+  end
+  if rt_mod_secret(m) then
+    rt_fail_class(15)
   end
   let n = mem_load_value(value_data(m), 16)
   ct_public(n)
@@ -708,7 +744,7 @@ make a function called rt_mod_like takes m returns block
   mem_store(block, 32, count)
   mem_store(block, 40, rt_mod_kind(m))
   mem_store(block, 48, rt_mod_word(m, 48))
-  mem_store(block, 56, rt_mod_word(m, 56))
+  mem_store(block, 56, rt_mod_n0(src))
   rt_lb_zero(block, 64, count)
   rt_lb_copy(block, 64 + 8 * count, src, 64 + 8 * count, 2 * count)
   ct_secret(block)
@@ -1274,6 +1310,86 @@ make a function called rt_mod_block_make takes x, n returns m
   return m
 end
 
+# x reduced modulo a secret modulus: p's residue, which is odd and has exactly
+# bits bits (spec 1.14). bits is public, and every step here is fixed by it
+# and by p's modulus. Whether p's residue is what bits declares is the one
+# fact that leaves the class: ct_declassify lists it, naming the caller. The
+# block holds, at 16, a new list naming the modulus, so that modints of one
+# secret modulus are those made from this one, and its limbs are never
+# compared.
+make a function called mod_make_secret takes x, p, bits returns m
+  require (rt_is_integer(x) or (value_class(x) == 15)) and (value_class(p) == 15) and (value_class(bits) == 2) and (bits >= 2)
+  let pb = rt_mod_box(p)
+  let pc = rt_mod_limbs(pb)
+  let count = word_shr(bits + 31, 5)
+  let plain = rt_mod_plain(pb)
+  # odd, bit bits - 1 set, and no bit at or above bits: each a word, combined
+  # by masks
+  let odd = word_and(mem_load(plain, 16), 1)
+  let top = 0
+  let ti = word_shr(bits - 1, 5)
+  if ti < pc then
+    let top = word_and(word_shr(mem_load(plain, 16 + 8 * ti), word_and(bits - 1, 31)), 1)
+  end
+  let above = 0
+  let i = 0
+  while i < pc do
+    let limb = mem_load(plain, 16 + 8 * i)
+    if 32 * i >= bits then
+      let above = word_or(above, limb)
+    elif 32 * (i + 1) > bits then
+      let above = word_or(above, word_shr(limb, bits - 32 * i))
+    end
+    let i = i + 1
+  end
+  # above is below 2^32: above - 1 is negative only when it is 0
+  let ok = word_and(word_and(odd, top), word_shr(word_sub(above, 1), 63))
+  ct_declassify(ok)
+  if ok != 1 then
+    rt_lb_free(plain)
+    print("mod_make_secret: the modulus is not odd with exactly " + bits + " bits")
+    rt_stop(70)
+  end
+  let block = rt_alloc(48 + 24 * count)
+  mem_init_value(block, 16, [bits])
+  mem_store(block, 32, count)
+  mem_store(block, 40, 1)
+  mem_store(block, 48, bits)
+  let noff = 64 + 8 * count
+  rt_lb_zero(block, noff, count)
+  if pc < count then
+    rt_lb_copy(block, noff, plain, 16, pc)
+  else
+    rt_lb_copy(block, noff, plain, 16, count)
+  end
+  rt_lb_free(plain)
+  # -1/n modulo 2^32 by Newton's iteration, from n's lowest limb, in words
+  let low = mem_load(block, noff)
+  let y = 1
+  let j = 0
+  while j < 5 do
+    let y = word_and(word_mul(y, word_sub(2, word_and(word_mul(low, y), rt_mask32()))), rt_mask32())
+    let j = j + 1
+  end
+  mem_store(block, 56, word_and(word_sub(0, y), rt_mask32()))
+  # 2^(64 count) modulo n, by reducing it over 2 count + 1 limbs
+  rt_lb_zero(block, noff + 8 * count, count)
+  let big = rt_lb_new(2 * count + 1)
+  mem_store(big, 16 + 16 * count, 1)
+  rt_lb_reduce(block, noff + 8 * count, big, 16, 2 * count + 1, block, noff, count)
+  rt_lb_free(big)
+  rt_lb_zero(block, 64, count)
+  ct_secret(block)
+  let shape = rt_mod_held(block)
+  if value_class(x) == 15 then
+    let m = rt_mod_convert(x, shape)
+  else
+    let m = rt_mod_int_like(shape, x)
+  end
+  ensure (value_class(m) == 15) and rt_mod_secret(m) and rt_mod_same_modulus(m, shape)
+  return m
+end
+
 # The residue of the public integer x, as the block's kind keeps one, into a
 # modint block whose header, modulus and 2^(64 count) modulo n are written:
 # x's bits reduced over all its limbs, and for odd n then multiplied into
@@ -1307,7 +1423,7 @@ make a function called rt_mod_set_int takes block, x returns r
       rt_lb_reduce(block, 64, xb, 16, xc, block, noff, count)
     end
     if kind == 1 then
-      rt_lb_mont_mul(block, 64, block, 64, block, noff + 8 * count, block, noff, count, rt_mod_header(block, 56))
+      rt_lb_mont_mul(block, 64, block, 64, block, noff + 8 * count, block, noff, count, rt_mod_n0(block))
     end
     if x < 0 then
       rt_lb_sub_mod(block, 64, zero, 16, block, 64, block, noff, count)
@@ -1353,6 +1469,10 @@ make a function called rt_mod_convert takes x0, shape0 returns m
       rt_lb_copy(t, 16, plain, 16, count)
     end
     rt_lb_mask_top(t, 16, count, rt_mod_word(shape, 48))
+  elif sc < count then
+    # x's residue is below 2^(32 sc), and n has more than 32 (count - 1)
+    # bits, so it is below n already: the counts alone decide this
+    rt_lb_copy(t, 16, plain, 16, sc)
   else
     rt_lb_reduce(t, 16, plain, 16, sc, block, rt_mod_noff(shape), count)
   end
@@ -1373,7 +1493,7 @@ make a function called rt_mod_plain takes m returns block
   if rt_mod_kind(m) == 1 then
     let one = rt_lb_new(count)
     mem_store(one, 16, 1)
-    rt_lb_mont_mul(block, 16, src, 64, one, 16, src, rt_mod_noff(m), count, rt_mod_word(m, 56))
+    rt_lb_mont_mul(block, 16, src, 64, one, 16, src, rt_mod_noff(m), count, rt_mod_n0(src))
     rt_lb_free(one)
   else
     rt_lb_copy(block, 16, src, 64, count)
@@ -1388,7 +1508,7 @@ make a function called rt_mod_store_plain takes m, d, doff, plain, poff returns 
   let count = rt_mod_limbs(m)
   if rt_mod_kind(m) == 1 then
     let src = value_data(m)
-    rt_lb_mont_mul(d, doff, plain, poff, src, rt_mod_r2off(m), src, rt_mod_noff(m), count, rt_mod_word(m, 56))
+    rt_lb_mont_mul(d, doff, plain, poff, src, rt_mod_r2off(m), src, rt_mod_noff(m), count, rt_mod_n0(src))
   else
     rt_lb_copy(d, doff, plain, poff, count)
   end
@@ -1411,7 +1531,7 @@ make a function called mod_value takes m returns v
   let plain = rt_mod_plain(m)
   ct_reveal(plain)
   let v = rt_mod_plain_int(plain, m)
-  ensure rt_is_integer(v) and (v >= 0) and (v < mod_modulus(m))
+  ensure rt_is_integer(v) and (v >= 0) and (rt_mod_secret(m) or (v < mod_modulus(m)))
   return v
 end
 
@@ -1430,7 +1550,7 @@ make a function called mod_reveal takes m returns v
   let plain = rt_mod_plain(m)
   ct_declassify(plain)
   let v = rt_mod_plain_int(plain, m)
-  ensure rt_is_integer(v) and (v >= 0) and (v < mod_modulus(m))
+  ensure rt_is_integer(v) and (v >= 0) and (rt_mod_secret(m) or (v < mod_modulus(m)))
   return v
 end
 
@@ -1465,7 +1585,11 @@ end
 
 make a function called rt_modint_to_s takes m returns s
   require value_class(m) == 15
-  let s = to_s(mod_value(m)) + " mod " + to_s(mod_modulus(m))
+  # a secret modulus is not printed, and neither is its residue
+  if rt_mod_secret(m) then
+    rt_fail_class(15)
+  end
+  let s =to_s(mod_value(m)) + " mod " + to_s(mod_modulus(m))
   ensure value_class(s) == 8
   return s
 end
@@ -1514,7 +1638,7 @@ make a function called rt_mod_mul_into takes d, a, b returns r
   let noff = rt_mod_noff(a)
   let kind = rt_mod_kind(a)
   if kind == 1 then
-    rt_lb_mont_mul(d, 64, pa, 64, pb, 64, pa, noff, count, rt_mod_word(a, 56))
+    rt_lb_mont_mul(d, 64, pa, 64, pb, 64, pa, noff, count, rt_mod_n0(pa))
   elif kind == 0 then
     let p = rt_lb_new(2 * count)
     rt_lb_mul_full(p, 16, pa, 64, pb, 64, count)
@@ -1724,7 +1848,6 @@ make a function called rt_mod_inverse takes m0 returns r
   let count = rt_mod_limbs(m)
   let kind = rt_mod_kind(m)
   let k = rt_mod_word(m, 48)
-  let n = mod_modulus(m)
   let pm = value_data(m)
   let plain = rt_mod_plain(m)
   let inv = rt_lb_new(count)
@@ -1735,7 +1858,8 @@ make a function called rt_mod_inverse takes m0 returns r
     let ok = word_and(mem_load(plain, 16), 1)
     rt_lb_invert_pow2(inv, 16, plain, 16, count, k)
   else
-    let ok = rt_mod_inverse_split(inv, plain, n, count)
+    # n is neither odd nor 2^k, so it is public (a secret modulus is odd)
+    let ok = rt_mod_inverse_split(inv, plain, mod_modulus(m), count)
   end
   if ok == 0 then
     rt_fail_class(15)
@@ -1745,7 +1869,7 @@ make a function called rt_mod_inverse takes m0 returns r
   rt_lb_free(plain)
   rt_lb_free(inv)
   let r = rt_mod_wrap(block)
-  ensure (value_class(r) == 15) and (mod_modulus(r) == n)
+  ensure (value_class(r) == 15) and rt_mod_same_modulus(r, m)
   return r
 end
 

@@ -174,30 +174,94 @@ end
 #                                              keys.patlang RSA key, the
 #                                              salt 32 random bytes
 #   tls_rsa_pss_sign_salted(key, msg, salt) -> the same with a given salt
-#   tls_rsa_pss_sign_d(n, d, msg, salt)     -> the same under n and d's
-#                                              bytes, ints or modints
+#   tls_rsa_pss_sign_crt(n, e, secret, pbits, qbits, msg, salt)
+#                                           -> the same under n, e and the
+#                                              key's secret parts
 #
 # rsa_pss_rsae_sha256 (RFC 8446 4.2.3): SHA-256, MGF1 with SHA-256, a
-# 32-byte salt, RFC 8017 8.1.1 and 9.1.1. m^d modulo n is pow with d as a
-# modint modulo 2^(8 len(d)), whose ladder takes the same steps for every d
-# of that length (spec 1.14). The modulus is n, which is public. The Chinese remainder theorem would take a quarter of the time,
-# but its moduli are the primes p and q, which are secret, and a modint's
-# time is promised to depend on nothing but its modulus (spec 1.14), so
-# the primes' values would be outside what the constant-time check follows.
-# The one value revealed is the signature.
+# 32-byte salt, RFC 8017 8.1.1 and 9.1.1. m^d modulo n is found by the
+# Chinese remainder theorem (RFC 8017 5.1.2, 2.b): powers modulo the primes
+# p and q, which are secret moduli made with mod_make_secret (spec 1.14),
+# with dp and dq as modint exponents, then combined as Garner's formula
+# gives. The secret parts are big-endian bytes, ints or modints modulo 256:
+# [d, p, q, dp, dq, qinv]. pbits and qbits are the primes' lengths, which
+# are public. Before the signature leaves the class, s^e is checked to be m
+# modulo n: a fault in one of the two powers would otherwise give a
+# signature from which n's factors follow (Boneh, DeMillo and Lipton), so
+# on a fault m^d is found modulo n alone, with d. Revealed: whether the
+# primes are odd with their declared lengths, whether s^e is m, and the
+# signature.
 
-# m^d modulo n, a modint: m an int below n, d big-endian bytes, ints or
-# modints modulo 256.
-make a function called tls_rsa_power takes n, d, m returns s
-  require (n >= 3) and (list_len(d) >= 1)
+# Big-endian bytes, ints or modints modulo 256, as one modint modulo
+# 2^(8 len): a secret number, as pow's exponent or a modulus's source.
+make a function called tls_secret_number takes bytes returns x
+  require list_len(bytes) >= 1
   let byte = mod_make(0, 256)
-  let e = mod_make(0, pow(2, 8 * list_len(d)))
+  let x = mod_make(0, pow(2, 8 * list_len(bytes)))
   let i = 0
-  while i < list_len(d) do
-    let e = e * 256 + mod_make(mod_make(d[i], byte), e)
+  while i < list_len(bytes) do
+    let x = x * 256 + mod_make(mod_make(bytes[i], byte), x)
     let i = i + 1
   end
-  let s = pow(mod_make(m, n), e)
+  ensure type_of(x) == "modint"
+  return x
+end
+
+# m^d modulo n, a modint: m an int below n, d big-endian bytes, ints or
+# modints modulo 256. pow's ladder takes the same steps for every d of its
+# length.
+make a function called tls_rsa_power takes n, d, m returns s
+  require (n >= 3) and (list_len(d) >= 1)
+  let s = pow(mod_make(m, n), tls_secret_number(d))
+  ensure type_of(s) == "modint"
+  return s
+end
+
+# x^d modulo n by the Chinese remainder theorem, for x a modint modulo n:
+# m1 = x^dp modulo p, m2 = x^dq modulo q, h = qinv (m1 - m2) modulo p, and
+# m2 + h q modulo n.
+make a function called tls_rsa_crt_power takes x, secret, pbits, qbits returns s
+  require (type_of(x) == "modint") and (list_len(secret) == 6)
+  let q = tls_secret_number(secret[2])
+  let zp = mod_make_secret(0, tls_secret_number(secret[1]), pbits)
+  let zq = mod_make_secret(0, q, qbits)
+  let m1 = pow(mod_make(x, zp), tls_secret_number(secret[3]))
+  let m2 = pow(mod_make(x, zq), tls_secret_number(secret[4]))
+  let h = mod_make(tls_secret_number(secret[5]), zp) * (m1 - mod_make(m2, zp))
+  let s = mod_make(m2, x) + mod_make(h, x) * mod_make(q, x)
+  ensure type_of(s) == "modint"
+  return s
+end
+
+# 1 when the modint t is not 0, else 0, a word modulo 2^32, for t's modulus
+# below 2^size. t's value is below 2^size, so u = 2^size - t is 2^size when t
+# is 0 and below it otherwise: u divided by 2^size is 1 or 0. The division is
+# exact once u's low size bits are taken off, in the odd modulus
+# 2^(size + 64) + 1, where 2^size is invertible; that modulus is made once,
+# and every value goes into it by mod_make with a modint of it, which takes
+# its header as it is.
+make a function called tls_rsa_nonzero takes t, size returns nz
+  require (type_of(t) == "modint") and (size >= 8)
+  let b = size + 64
+  let wide = mod_make(0, pow(2, b) + 1)
+  let u = mod_make(pow(2, size), wide) - mod_make(t, wide)
+  let low = mod_make(mod_make(u, pow(2, size)), wide)
+  # 2^b is -1 there, so 2^size times -2^(b - size) is 1
+  let top = (u - low) * mod_make(pow(2, b) + 1 - pow(2, b - size), wide)
+  let nz = 1 - mod_make(top, 4294967296)
+  ensure type_of(nz) == "modint"
+  return nz
+end
+
+# m^d modulo n, a modint, by the Chinese remainder theorem, checked against
+# the public exponent e; on a fault, by d modulo n alone. n is k bytes long.
+make a function called tls_rsa_private_power takes n, k, e, secret, pbits, qbits, m returns s
+  require (n >= 3) and (list_len(secret) == 6)
+  let x = mod_make(m, n)
+  let s = tls_rsa_crt_power(x, secret, pbits, qbits)
+  if mod_reveal(tls_rsa_nonzero(pow(s, e) - x, 8 * k)) == 1 then
+    let s = tls_rsa_power(n, secret[0], m)
+  end
   ensure type_of(s) == "modint"
   return s
 end
@@ -230,23 +294,29 @@ make a function called tls_pss_encode takes msg, salt, em_bits returns em
   return em
 end
 
-make a function called tls_rsa_pss_sign_d takes n, d, msg, salt returns sig
-  require (type_of(msg) == "list") and (list_len(salt) == 32)
+make a function called tls_rsa_pss_sign_crt takes n, e, secret, pbits, qbits, msg, salt returns sig
+  require (type_of(msg) == "list") and (list_len(salt) == 32) and (list_len(secret) == 6)
   let k = tls_byte_len(n)
-  require list_len(d) == k
   let em = tls_pss_encode(msg, salt, tls_bit_len(tls_int_bytes(n, k)) - 1)
-  let s = mod_reveal(tls_rsa_power(n, d, tls_bytes_int(em)))
+  let s = mod_reveal(tls_rsa_private_power(n, k, e, secret, pbits, qbits, tls_bytes_int(em)))
   let sig = tls_int_bytes(s, k)
   ensure list_len(sig) == k
   return sig
 end
 
-# A keys.patlang RSA key: ["rsa", n, e, d, p, q, dp, dq, qinv]. d is taken
-# as n's length of bytes; like reading the key, that is not constant time.
+# A keys.patlang RSA key's secret parts, as tls_rsa_pss_sign_crt takes
+# them: [[d, p, q, dp, dq, qinv], pbits, qbits], bytes and two lengths.
+make a function called tls_rsa_secret_parts takes key returns parts
+  require (key[0] == "rsa") and (list_len(key) == 11)
+  let parts = [[key[3], key[4], key[5], key[6], key[7], key[8]], key[9], key[10]]
+  ensure list_len(parts) == 3
+  return parts
+end
+
 make a function called tls_rsa_pss_sign_salted takes key, msg, salt returns sig
   require (key[0] == "rsa") and (list_len(salt) == 32)
-  let n = key[1]
-  let sig = tls_rsa_pss_sign_d(n, tls_int_bytes(key[3], tls_byte_len(n)), msg, salt)
+  let parts = tls_rsa_secret_parts(key)
+  let sig = tls_rsa_pss_sign_crt(key[1], key[2], parts[0], parts[1], parts[2], msg, salt)
   ensure type_of(sig) == "list"
   return sig
 end

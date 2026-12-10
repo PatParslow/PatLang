@@ -11,6 +11,11 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     When the constant-time check reads it
     Then it reports nothing about the exponents and exits 0
 
+  Scenario: arithmetic modulo a secret modulus depends on its declared length alone
+    Given a program making a secret modulus of 255 bits from a modint, and adding, multiplying, dividing, raising to powers and converting modulo it, comparing the results only in asserts
+    When the constant-time check reads it
+    Then it lists the modulus's check as declared by the program, reports nothing, and exits 0
+
   Scenario: a branch on whether two modints are equal is reported
     Given a program with if a == b, for modints a and b
     When the constant-time check reads it
@@ -51,10 +56,10 @@ Feature: the constant-time check (spec 1.14 and 2.7)
     When the constant-time check reads it
     Then it lists whether a candidate k is in range, the message's hash, and r and s as declared reveals, reports nothing, and exits 0
 
-  Scenario: RSA-PSS signing has no value-dependent step but the signature
-    Given the tls package's RSA-PSS signing, pow modulo n with the secret private exponent as a modint
+  Scenario: RSA-PSS signing by the Chinese remainder theorem has no value-dependent step but its declared reveals
+    Given the tls package's RSA-PSS signing under leaf_rsa.key's secret parts, by powers modulo the secret primes, checked for a fault, and modulo n with d where one is found
     When the constant-time check reads it
-    Then it lists the message's hash and the signature as declared reveals, reports nothing, and exits 0
+    Then it lists the primes' lengths, the message's hash, the fault check's verdict, the signature and the key reader's P-256 public key as declared reveals, reports nothing, and exits 0
 
   Scenario: the TLS 1.3 key schedule has no value-dependent step
     Given HKDF-Extract, Derive-Secret and HKDF-Expand-Label from the tls package, with SHA-256 and SHA-384, on a secret shared secret

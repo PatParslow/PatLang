@@ -12,11 +12,13 @@ Feature: tls package: signing for a TLS server's CertificateVerify, with ECDSA P
 
   With an RSA key it signs with RSA-PSS, SHA-256 and MGF1, its salt as long
   as the hash (rsa_pss_rsae_sha256, RFC 8446 4.2.3; RFC 8017 8.1.1). The
-  encoded message raised to the private exponent is `pow` modulo n with the
-  exponent as a modint, whose ladder takes the same steps for every exponent
-  of its length, so the exponent's bits steer no branch or address. With a
-  given salt the signature is fixed: the oracle's own RFC 8017 encoding and
-  Python's pow give the same bytes.
+  encoded message raised to the private exponent is found by the Chinese
+  remainder theorem: powers modulo the primes, which are secret moduli, with
+  dp and dq as modint exponents, so neither the primes nor the exponents
+  steer a branch or an address. s^e is checked to be the message before the
+  signature leaves the class, and on a fault the power is taken modulo n
+  with d. With a given salt the signature is fixed: the oracle's own RFC 8017
+  encoding and Python's pow give the same bytes.
 
   Scenario: RFC 6979's P-256 key signs "sample" and "test" with SHA-256 as the RFC gives
     Given the P-256 private key "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
@@ -35,3 +37,12 @@ Feature: tls package: signing for a TLS server's CertificateVerify, with ECDSA P
 
   Scenario: RSA-PSS signatures with random salts verify with cryptography and with tls_rsa_pss_verify
     Then for leaf_rsa.key and a new 3072-bit key, each signature of messages of lengths 0, 1 and 200 verifies with cryptography and with tls_rsa_pss_verify, is refused by both for the message changed, and differs from a second signature of the same message
+
+  Scenario: the Chinese remainder theorem's power is m^d modulo n
+    Then for leaf_rsa.key and a new 3072-bit key, and m of 0, 1, 2, n - 1 and a random number below n, the power by the primes is m^d modulo n
+
+  Scenario: a fault in the power by the primes is found, and the signature is made modulo n
+    Then leaf_rsa.key with the last byte of dp, and then of qinv, changed signs a message with the salt 00 01 .. 1f as the oracle does with the key as it is
+
+  Scenario: the fault check's test of zero
+    Then for moduli of 2048, 1001 and 64 bits, of 0, 1, 2^31, 2^32, n - 1 and 2^(bits - 2), only 0 is found to be 0
