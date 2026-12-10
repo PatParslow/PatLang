@@ -88,6 +88,13 @@ adding a file that breaks it, seeing it fail, and deleting the file.
 - Reread every loop you touched for `s = s + ...` (CLAUDE.md 4.5).
 - Run the changed path by hand on a real input: a rewritten runner with one real
   argument, a changed selftest through `run_selftests.patlang PATH`.
+- **Rerun every scenario whose expected text you copied from a program's
+  output** after your last edit to anything that program reads, through its
+  runner (one feature file, interpreted). An expectation copied at 20:51 from
+  the constant-time check on RSA signing went stale at 20:54, when `keys.patlang`
+  and `sign.patlang` changed: the check lists its declared reveals in the order
+  it reaches them, and the gates failed it on three engines. Because 533 units
+  read the step file, correcting it cost an hour of gates.
 - Make a failure path fail once and read the exit code without a pipe after the
   command.
 - `self_hosting/build/v2_interp.exe self_hosting/tools/run_repository_checks.patlang`
